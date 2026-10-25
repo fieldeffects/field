@@ -9,7 +9,7 @@
  *
  * The CPU-side scene rendering (Frame pixel buffers in 0xRRGGBBAA) is
  * unchanged — this backend handles GPU presentation of those buffers
- * plus line-strip overlays (oscillograph stream, connection cords).
+ * plus anti-aliased line overlays (oscillograph stream, connection cords).
  *
  * Common renderer interface (both backends implement these):
  *
@@ -48,8 +48,10 @@
 /* Layer count matching the renderer interface. */
 #define RENDERER_LAYER_COUNT 6
 
-/* Maximum vertices for a single line strip draw (oscillograph uses 128). */
-#define GL_LINE_MAX_VERTICES 128
+/* Maximum input points for a single line draw (oscillograph ring buffer uses
+ * up to 128). Each input point expands to 2 output vertices (left/right edge
+ * of the triangle strip), so the max output vertex count is 2 * this value. */
+#define GL_LINE_MAX_POINTS 128
 
 /******************************************************************************************************************************
  * Minimal OpenGL 3.3 Core loader — no external dependencies.
@@ -81,7 +83,7 @@ typedef ptrdiff_t      GLintptr;
 #define GL_TRUE                   1
 #define GL_COLOR_BUFFER_BIT       0x00004000
 #define GL_TRIANGLES              0x0004
-#define GL_LINE_STRIP             0x0003
+#define GL_TRIANGLE_STRIP         0x0005
 #define GL_FLOAT                  0x1406
 #define GL_UNSIGNED_BYTE          0x1401
 #define GL_TEXTURE_2D             0x0DE1
@@ -101,6 +103,7 @@ typedef ptrdiff_t      GLintptr;
 #define GL_BLEND                  0x0BE2
 #define GL_SRC_ALPHA              0x0302
 #define GL_ONE_MINUS_SRC_ALPHA    0x0303
+#define GL_ONE                    0x0001
 #define GL_SCISSOR_TEST           0x0C11
 #define GL_VERTEX_SHADER          0x8B31
 #define GL_FRAGMENT_SHADER        0x8B30
@@ -109,9 +112,6 @@ typedef ptrdiff_t      GLintptr;
 #define GL_ARRAY_BUFFER           0x8892
 #define GL_DYNAMIC_DRAW           0x88E8
 #define GL_STATIC_DRAW            0x88E4
-#define GL_LINE_SMOOTH            0x0B20
-#define GL_LINE_SMOOTH_HINT       0x0C52
-#define GL_NICEST                 0x1102
 
 #define GL_RENDERER  0x1F01
 #define GL_VERSION   0x1F02
@@ -159,7 +159,6 @@ typedef GLint          (APIENTRY *PFNGLGETUNIFORMLOCATIONPROC)(GLuint, const GLc
 typedef void           (APIENTRY *PFNGLUNIFORM1IPROC)(GLint, GLint);
 typedef void           (APIENTRY *PFNGLUNIFORM4FPROC)(GLint, GLfloat, GLfloat, GLfloat, GLfloat);
 typedef const GLubyte* (APIENTRY *PFNGLGETSTRINGPROC)(GLenum);
-typedef void           (APIENTRY *PFNGLHINTPROC)(GLenum, GLenum);
 
 static PFNGLVIEWPORTPROC              pglViewport              = nullptr;
 static PFNGLCLEARCOLORPROC            pglClearColor            = nullptr;
@@ -203,7 +202,6 @@ static PFNGLGETUNIFORMLOCATIONPROC    pglGetUniformLocation    = nullptr;
 static PFNGLUNIFORM1IPROC             pglUniform1i             = nullptr;
 static PFNGLUNIFORM4FPROC             pglUniform4f             = nullptr;
 static PFNGLGETSTRINGPROC             pglGetString             = nullptr;
-static PFNGLHINTPROC                  pglHint                  = nullptr;
 
 #define glViewport              pglViewport
 #define glClearColor            pglClearColor
@@ -247,7 +245,6 @@ static PFNGLHINTPROC                  pglHint                  = nullptr;
 #define glUniform1i             pglUniform1i
 #define glUniform4f             pglUniform4f
 #define glGetString             pglGetString
-#define glHint                  pglHint
 
 static bool load_gl_functions(void)
 {
@@ -297,7 +294,6 @@ static bool load_gl_functions(void)
     LOAD(glUniform1i,             PFNGLUNIFORM1IPROC)
     LOAD(glUniform4f,             PFNGLUNIFORM4FPROC)
     LOAD(glGetString,             PFNGLGETSTRINGPROC)
-    LOAD(glHint,                  PFNGLHINTPROC)
 
     #undef LOAD
     return true;
@@ -334,24 +330,38 @@ void main() {
 
 static const char* LINE_VS = R"GLSL(
 #version 330 core
-layout(location = 0) in vec2 aPos;
+layout(location = 0) in vec3 aPos;   /* xy = 0-1 normalized, Y-up; z = across-line UV (0..1) */
 uniform vec4 uColor;
-uniform vec4 uFade; /* x = alpha at vertex 0, y = per-vertex alpha step */
+uniform vec4 uFade; /* x = alpha at point 0, y = per-point step, z = AA width */
 out vec4 vColor;
+out float vU;
+out float vAAWidth;
 void main() {
     vec2 clip = vec2(aPos.x * 2.0 - 1.0, aPos.y * 2.0 - 1.0);
     gl_Position = vec4(clip, 0.0, 1.0);
-    float a = uFade.x + float(gl_VertexID) * uFade.y;
+    /* Each input point generates two vertices (left/right edge) */
+    float a = uFade.x + float(gl_VertexID / 2) * uFade.y;
     vColor = vec4(uColor.rgb, a);
+    vU = aPos.z;
+    vAAWidth = uFade.z;
 }
 )GLSL";
 
 static const char* LINE_FS = R"GLSL(
 #version 330 core
 in vec4 vColor;
+in float vU;
+in float vAAWidth;
 out vec4 FragColor;
 void main() {
-    FragColor = vColor;
+    /* Procedural anti-aliasing: fixed AA width (no fwidth discontinuities
+     * at triangle-strip joints). d = 0 at centre, 1 at edge. */
+    float d = abs(vU - 0.5) * 2.0;
+    float coverage = 1.0 - smoothstep(1.0 - vAAWidth, 1.0, d);
+    /* Premultiplied alpha: overlapping fragments at joints add up
+     * instead of double-brightening. */
+    float a = vColor.a * coverage;
+    FragColor = vec4(vColor.rgb * a, a);
 }
 )GLSL";
 
@@ -481,7 +491,7 @@ static GLuint link_program(const char* vs_src, const char* fs_src)
     glEnableVertexAttribArray(1);
     glBindVertexArray(0);
 
-    /* Line pipeline (colored line strip) */
+    /* Line pipeline (anti-aliased triangle strip) */
     ctx->pipeline.line_program = link_program(LINE_VS, LINE_FS);
     if (!ctx->pipeline.line_program) return false;
     ctx->pipeline.line_u_color = glGetUniformLocation(ctx->pipeline.line_program, "uColor");
@@ -489,20 +499,18 @@ static GLuint link_program(const char* vs_src, const char* fs_src)
 
     glGenVertexArrays(1, &ctx->pipeline.line_vao);
     glBindVertexArray(ctx->pipeline.line_vao);
-    constexpr GLsizeiptr line_vbo_size = GL_LINE_MAX_VERTICES * 2 * sizeof(float);
+    /* 2 output verts per input point, 3 floats per vertex (x, y, across-line UV) */
+    constexpr GLsizeiptr line_vbo_size = GL_LINE_MAX_POINTS * 2 * 3 * sizeof(float);
     glGenBuffers(1, &ctx->pipeline.line_vbo);
     glBindBuffer(GL_ARRAY_BUFFER, ctx->pipeline.line_vbo);
     glBufferData(GL_ARRAY_BUFFER, line_vbo_size, nullptr, GL_DYNAMIC_DRAW);
-    glVertexAttribPointer(0, 2, GL_FLOAT, GL_FALSE, 2 * sizeof(float), (void*)0);
+    glVertexAttribPointer(0, 3, GL_FLOAT, GL_FALSE, 3 * sizeof(float), (void*)0);
     glEnableVertexAttribArray(0);
     glBindVertexArray(0);
 
     /* Fixed state */
     glEnable(GL_BLEND);
     glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
-    /* Antialias line strips (GL_LINE_SMOOTH is core since GL 1.0) */
-    glEnable(GL_LINE_SMOOTH);
-    glHint(GL_LINE_SMOOTH_HINT, GL_NICEST);
     glClearColor(0.f, 0.f, 0.f, 0.f);
 
     /* Create layer textures (empty, will be filled by renderer_upload_layer) */
@@ -596,6 +604,8 @@ static void renderer_begin_render(RendererContext* restrict ctx, uint32_t image_
 static void renderer_draw_layer(RendererContext* restrict ctx, int layer_index)
 {
     glUseProgram(ctx->pipeline.layer_program);
+    /* Straight alpha for layer compositing (lines use premultiplied). */
+    glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
     glActiveTexture(GL_TEXTURE0);
     glBindTexture(GL_TEXTURE_2D, ctx->layer_textures[layer_index]);
     glUniform1i(ctx->pipeline.layer_u_tex, 0);
@@ -607,9 +617,13 @@ static void renderer_draw_layer(RendererContext* restrict ctx, int layer_index)
     glBindTexture(GL_TEXTURE_2D, 0);
 }
 
-/* Draw a line strip whose vertex opacity ramps linearly from `alpha0` at the
- * first vertex to `alpha1` at the last vertex.
- * `data` is count*2 floats in 0-1 normalized coords (Y-up).
+/* Draw an anti-aliased line strip whose vertex opacity ramps linearly from
+ * `alpha0` at the first point to `alpha1` at the last point.
+ *
+ * `data` is count*2 floats in 0-1 normalized coords (Y-up). The polyline is
+ * expanded into a triangle strip (2 vertices per point, 3 floats per vertex:
+ * x, y, across-line UV) so the fragment shader can apply procedural AA.
+ *
  * Scissor is in screen coords (top-left origin); converted to GL bottom-left origin. */
 static void renderer_draw_line_fade(RendererContext* restrict ctx,
                                     const float* restrict data, uint32_t count,
@@ -617,7 +631,18 @@ static void renderer_draw_line_fade(RendererContext* restrict ctx,
                                     int32_t scissor_l, int32_t scissor_t,
                                     uint32_t scissor_w, uint32_t scissor_h)
 {
-    if (count < 2) return;
+    if (count < 2 || count > GL_LINE_MAX_POINTS) return;
+
+    /* Expand the polyline into an anti-aliased triangle strip.
+     * 3px quad → ~2px visible core + 1px AA each edge. */
+    constexpr float HALF_WIDTH_PX = 1.5f;
+    const uint32_t out_count = count * 2;     /* 2 vertices per input point */
+
+    /* Stack-allocated expansion buffer: 2 verts/point * 3 floats/vert */
+    float expanded[GL_LINE_MAX_POINTS * 2 * 3];
+    ff_expand_polyline_aa(expanded, data, count,
+                          (float)ctx->width, (float)ctx->height,
+                          HALF_WIDTH_PX);
 
     /* Set scissor (convert top-left Y to bottom-left Y for OpenGL) */
     if (scissor_w > 0 && scissor_h > 0) {
@@ -631,10 +656,15 @@ static void renderer_draw_line_fade(RendererContext* restrict ctx,
 
     glUseProgram(ctx->pipeline.line_program);
 
-    /* Upload vertex data — OpenGL handles this correctly per-draw since
-     * glBufferData + glDrawArrays are executed in order on the GPU. */
+    /* Premultiplied alpha: overlapping quads at joints add up instead of
+     * double-brightening (which showed as dots). Restored to straight alpha
+     * by renderer_draw_layer. */
+    glBlendFunc(GL_ONE, GL_ONE_MINUS_SRC_ALPHA);
+
+    /* Upload expanded vertex data */
     glBindBuffer(GL_ARRAY_BUFFER, ctx->pipeline.line_vbo);
-    glBufferData(GL_ARRAY_BUFFER, (GLsizeiptr)(count * 2 * sizeof(float)), data, GL_DYNAMIC_DRAW);
+    glBufferData(GL_ARRAY_BUFFER, (GLsizeiptr)(out_count * 3 * sizeof(float)),
+                 expanded, GL_DYNAMIC_DRAW);
 
     /* Uniform color: 0xRRGGBBAA → vec4(r, g, b, a) in 0-1 range */
     glUniform4f(ctx->pipeline.line_u_color,
@@ -643,12 +673,14 @@ static void renderer_draw_line_fade(RendererContext* restrict ctx,
                 (float)ff_extract_byte(color, 1) / 255.0f,
                 (float)ff_extract_byte(color, 0) / 255.0f);
 
-    /* Fade ramp: the vertex shader computes alpha = uFade.x + gl_VertexID * uFade.y */
+    /* Fade ramp + AA width: vertex shader uses uFade.x + (gl_VertexID/2)*uFade.y
+     * for alpha, uFade.z for the fixed AA transition width. */
     glUniform4f(ctx->pipeline.line_u_fade, alpha0,
-                (alpha1 - alpha0) / (float)(count - 1), 0.0f, 0.0f);
+                (alpha1 - alpha0) / (float)(count - 1),
+                1.0f / HALF_WIDTH_PX, 0.0f);
 
     glBindVertexArray(ctx->pipeline.line_vao);
-    glDrawArrays(GL_LINE_STRIP, 0, (GLsizei)count);
+    glDrawArrays(GL_TRIANGLE_STRIP, 0, (GLsizei)out_count);
     glBindVertexArray(0);
 
     glDisable(GL_SCISSOR_TEST);

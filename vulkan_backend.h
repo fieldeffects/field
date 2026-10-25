@@ -5,8 +5,8 @@
  *
  * Replaces the previous OpenGL 3.3 immediate-mode renderer. The CPU-side
  * scene rendering (Frame pixel buffers in 0xRRGGBBAA) is unchanged — this
- * backend only handles GPU presentation of those buffers plus line-strip
- * overlays (oscillograph stream, connection cords).
+ * backend only handles GPU presentation of those buffers plus anti-aliased
+ * line overlays (oscillograph stream, connection cords).
  *
  * Design notes (performance-critical, see AGENTS.md):
  * - No per-frame heap allocation. All Vulkan objects are created upfront.
@@ -16,6 +16,8 @@
  * - Push constants for line color avoid per-draw descriptor updates.
  * - Descriptor sets are pre-allocated per layer texture; only the image view
  *   is updated when a texture is (re)created.
+ * - Lines are expanded from polyline to triangle strip on the CPU so the
+ *   fragment shader can apply procedural anti-aliasing (fwidth-based).
  ******************************************************************************************************************************/
 
 /* Vulkan headers must come before GLFW so that VkResult/VkInstance/etc.
@@ -40,14 +42,17 @@
 /* Number of layer textures managed by the backend (BG, NG, FG, TL, ST, DO). */
 #define RENDERER_LAYER_COUNT 6
 
-/* Maximum vertices for a single line strip draw (oscillograph uses 128). */
-#define VK_LINE_MAX_VERTICES 128
+/* Maximum input points for a single line draw (oscillograph ring buffer uses
+ * up to 128). Each input point expands to 2 output vertices (left/right edge
+ * of the triangle strip), so the max output vertex count is 2 * this value. */
+#define VK_LINE_MAX_POINTS 128
 
-/* Maximum line strip draws per frame (stream + pending cord + established cords). */
+/* Maximum line draws per frame (stream + pending cord + established cords). */
 #define VK_LINE_MAX_DRAWS 64
 
-/* Line VBO size: enough for VK_LINE_MAX_DRAWS draws of VK_LINE_MAX_VERTICES each. */
-#define VK_LINE_VBO_SIZE (VK_LINE_MAX_VERTICES * 2 * sizeof(float) * VK_LINE_MAX_DRAWS)
+/* Line VBO size: each draw expands to 2 * VK_LINE_MAX_POINTS output vertices
+ * of 3 floats each (x, y, across-line UV). Sized for VK_LINE_MAX_DRAWS draws. */
+#define VK_LINE_VBO_SIZE (VK_LINE_MAX_POINTS * 2 * 3 * sizeof(float) * VK_LINE_MAX_DRAWS)
 
 /* Embedded SPIR-V shaders (compiled from shaders/ .vert and .frag at build time).
  * #embed gives char arrays; SPIR-V is 4-byte aligned so we cast to uint32_t*.
@@ -137,9 +142,11 @@ typedef struct {
     VkBuffer         quad_vbo;
     VkDeviceMemory   quad_vbo_memory;
 
-    /* Dynamic line vertex buffer (2 floats per vertex, pre-allocated).
-     * Multiple line draws per frame each get their own slot via line_vbo_offset
-     * so the CPU doesn't overwrite vertex data before the GPU reads it. */
+    /* Dynamic line vertex buffer (3 floats per vertex: x, y, across-line UV,
+     * pre-allocated). Multiple line draws per frame each get their own slot
+     * via line_vbo_offset so the CPU doesn't overwrite vertex data before
+     * the GPU reads it. Lines are expanded from LINE_STRIP input to
+     * TRIANGLE_STRIP quads on the CPU for fragment-shader anti-aliasing. */
     VkBuffer         line_vbo;
     VkDeviceMemory   line_vbo_memory;
     VkDeviceSize     line_vbo_offset;         /* reset to 0 each frame */
@@ -1219,13 +1226,13 @@ static void vk_update_layer_texture(VkCommandBuffer cmd, RendererContext* ctx,
 
         VkVertexInputBindingDescription bind_desc = {
             .binding   = 0,
-            .stride    = 2 * sizeof(float),
+            .stride    = 3 * sizeof(float),
             .inputRate = VK_VERTEX_INPUT_RATE_VERTEX,
         };
         VkVertexInputAttributeDescription attr_desc = {
             .location = 0,
             .binding  = 0,
-            .format   = VK_FORMAT_R32G32_SFLOAT,
+            .format   = VK_FORMAT_R32G32B32_SFLOAT,
             .offset   = 0,
         };
         VkPipelineVertexInputStateCreateInfo vi = {
@@ -1238,7 +1245,7 @@ static void vk_update_layer_texture(VkCommandBuffer cmd, RendererContext* ctx,
 
         VkPipelineInputAssemblyStateCreateInfo ia = {
             .sType    = VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO,
-            .topology = VK_PRIMITIVE_TOPOLOGY_LINE_STRIP,
+            .topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP,
         };
 
         VkPipelineViewportStateCreateInfo vp = {
@@ -1262,7 +1269,9 @@ static void vk_update_layer_texture(VkCommandBuffer cmd, RendererContext* ctx,
 
         VkPipelineColorBlendAttachmentState blend_att = {
             .blendEnable         = VK_TRUE,
-            .srcColorBlendFactor = VK_BLEND_FACTOR_SRC_ALPHA,
+            /* Premultiplied alpha: overlapping quads at joints add up
+             * instead of double-brightening (which showed as dots). */
+            .srcColorBlendFactor = VK_BLEND_FACTOR_ONE,
             .dstColorBlendFactor = VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA,
             .colorBlendOp        = VK_BLEND_OP_ADD,
             .srcAlphaBlendFactor = VK_BLEND_FACTOR_ONE,
@@ -1449,12 +1458,13 @@ static bool renderer_resize(RendererContext* restrict ctx, GLFWwindow* restrict 
  * Per-frame rendering
  ******************************************************************************************************************************/
 
-/* Push constant data for line shader (vec4 color + vec4 fade ramp). */
+/* Push constant data for line shader (vec4 color + vec4 fade/AA). */
 typedef struct {
     float r, g, b, a;       /* color; a = uniform alpha for solid lines */
-    float fade_alpha0;      /* opacity at the first vertex */
-    float fade_step;        /* opacity increment per vertex */
-    float pad[2];
+    float fade_alpha0;      /* opacity at the first point */
+    float fade_step;        /* opacity increment per point (shader divides vertex index by 2) */
+    float aa_width;         /* AA transition width in d-space (1 / HALF_WIDTH_PX) */
+    float pad;
 } VkLinePushConstants;
 
 /* Begin a frame: acquire next swapchain image, reset command buffer.
@@ -1540,10 +1550,15 @@ static void renderer_draw_layer(RendererContext* restrict ctx, int layer_index)
     vkCmdDraw(cmd, 6, 1, 0, 0);
 }
 
-/* Draw a line strip whose vertex opacity ramps linearly from `alpha0` at the
- * first vertex to `alpha1` at the last vertex. Records into the current cmd
- * buffer.
- * `data` is count*2 floats in 0-1 normalized coords (Y-up).
+/* Draw an anti-aliased line strip whose vertex opacity ramps linearly from
+ * `alpha0` at the first point to `alpha1` at the last point. Records into the
+ * current cmd buffer.
+ *
+ * `data` is count*2 floats in 0-1 normalized coords (Y-up). The polyline is
+ * expanded on the CPU into a triangle strip (2 vertices per point, 3 floats
+ * per vertex: x, y, across-line UV) so the fragment shader can apply
+ * procedural anti-aliasing via fwidth().
+ *
  * `scissor_l/t/w/h` optionally clips the draw (screen coords, Y-down from top).
  *
  * Each draw gets its own slot in the line VBO (via line_vbo_offset) so multiple
@@ -1555,19 +1570,31 @@ static void renderer_draw_line_fade(RendererContext* restrict ctx,
                                     int32_t scissor_l, int32_t scissor_t,
                                     uint32_t scissor_w, uint32_t scissor_h)
 {
-    if (count < 2) return;
+    if (count < 2 || count > VK_LINE_MAX_POINTS) return;
 
     VkCommandBuffer cmd = ctx->command_buffers[ctx->current_frame];
-    VkDeviceSize draw_size = (VkDeviceSize)count * 2 * sizeof(float);
+
+    /* Expand the polyline into an anti-aliased triangle strip.
+     * 3px quad → ~2px visible core + 1px AA each edge. */
+    constexpr float HALF_WIDTH_PX = 1.5f;
+    const uint32_t out_count = count * 2;     /* 2 vertices per input point */
+    VkDeviceSize draw_size = (VkDeviceSize)out_count * 3 * sizeof(float);
 
     /* Bounds check: don't overflow the line VBO */
     if (ctx->line_vbo_offset + draw_size > VK_LINE_VBO_SIZE) return;
 
-    /* Upload vertex data to this draw's slot in the line VBO */
+    /* Stack-allocated expansion buffer: 2 verts/point * 3 floats/vert */
+    float expanded[VK_LINE_MAX_POINTS * 2 * 3];
+    ff_expand_polyline_aa(expanded, data, count,
+                          (float)ctx->swapchain_extent.width,
+                          (float)ctx->swapchain_extent.height,
+                          HALF_WIDTH_PX);
+
+    /* Upload expanded vertex data to this draw's slot in the line VBO */
     void* mapped;
     vkMapMemory(ctx->device, ctx->line_vbo_memory, ctx->line_vbo_offset,
                 draw_size, 0, &mapped);
-    memcpy(mapped, data, draw_size);
+    memcpy(mapped, expanded, draw_size);
     vkUnmapMemory(ctx->device, ctx->line_vbo_memory);
 
     /* Set scissor if requested */
@@ -1588,8 +1615,8 @@ static void renderer_draw_line_fade(RendererContext* restrict ctx,
     vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, ctx->line_pipeline);
 
     /* Push constants: color as vec4 (0xRRGGBBAA → r,g,b,a in 0-1) plus the fade
-     * ramp. The vertex shader computes alpha = fade_alpha0 + gl_VertexIndex *
-     * fade_step, so a single draw can span the whole opacity ramp. */
+     * ramp. The vertex shader computes alpha = fade_alpha0 + (gl_VertexIndex/2)
+     * * fade_step, so a single draw can span the whole opacity ramp. */
     VkLinePushConstants pc = {
         .r = (float)ff_extract_byte(color, 3) / 255.0f,
         .g = (float)ff_extract_byte(color, 2) / 255.0f,
@@ -1597,14 +1624,16 @@ static void renderer_draw_line_fade(RendererContext* restrict ctx,
         .a = (float)ff_extract_byte(color, 0) / 255.0f,
         .fade_alpha0 = alpha0,
         .fade_step   = (alpha1 - alpha0) / (float)(count - 1),
+        .aa_width    = 1.0f / HALF_WIDTH_PX,  /* ~1px AA transition */
+        .pad         = 0.0f,
     };
     vkCmdPushConstants(cmd, ctx->line_pipeline_layout,
                        VK_SHADER_STAGE_VERTEX_BIT, 0, sizeof(pc), &pc);
 
     vkCmdBindVertexBuffers(cmd, 0, 1, &ctx->line_vbo, &ctx->line_vbo_offset);
-    vkCmdDraw(cmd, count, 1, 0, 0);
+    vkCmdDraw(cmd, out_count, 1, 0, 0);
 
-    /* Advance to the next slot (stride is 8 bytes, so always aligned) */
+    /* Advance to the next slot */
     ctx->line_vbo_offset += draw_size;
 }
 

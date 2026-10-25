@@ -1158,3 +1158,75 @@ static inline void ff_draw_ltrb_f(Frame* restrict canvas, const ltrb32u* restric
         }
     }
 }
+
+/** @brief Expand a polyline into an anti-aliased triangle strip for GPU rendering.
+ *
+ *  Converts @c count points (x,y pairs in 0-1 normalized coords, Y-up) into
+ *  @c count*2 vertices of 3 floats each (x, y, u) where u is the across-line
+ *  UV (0 = left edge, 1 = right edge). The fragment shader uses u for
+ *  procedural anti-aliasing.
+ *
+ *  The expansion is done in screen pixel space so the line width is uniform
+ *  regardless of aspect ratio. Interior points use the chord direction
+ *  (from i-1 to i+1) which is cheaper than averaging segment directions and
+ *  gives the same result for smooth curves.
+ *
+ *  @param out         Output buffer, must hold count*2*3 floats.
+ *  @param data        Input polyline, count*2 floats (x,y pairs, 0-1 Y-up).
+ *  @param count       Number of input points (>= 2).
+ *  @param viewport_w  Viewport width in pixels.
+ *  @param viewport_h  Viewport height in pixels.
+ *  @param half_width  Half line width in pixels (e.g. 1.5 for a ~2px visible line).
+ */
+static inline void ff_expand_polyline_aa(float* restrict out,
+                                         const float* restrict data,
+                                         uint32_t count,
+                                         float viewport_w,
+                                         float viewport_h,
+                                         float half_width)
+{
+    const float inv_w = 1.0f / viewport_w;
+    const float inv_h = 1.0f / viewport_h;
+
+    for (uint32_t i = 0; i < count; ++i) {
+        const float x = data[i * 2];
+        const float y = data[i * 2 + 1];
+
+        /* Direction in pixel space (Y-down: pixel Y is flipped from normalized Y-up).
+         * Endpoints use the single adjacent segment; interior points use the
+         * chord (i-1 → i+1) which is one subtraction instead of two normalised
+         * segment averages — same result for smooth curves. */
+        float dx, dy;
+        if (i == 0) {
+            dx = (data[2] - x) * viewport_w;
+            dy = (y - data[3]) * viewport_h;
+        } else if (i == count - 1) {
+            dx = (x - data[(i - 1) * 2]) * viewport_w;
+            dy = (data[(i - 1) * 2 + 1] - y) * viewport_h;
+        } else {
+            dx = (data[(i + 1) * 2] - data[(i - 1) * 2]) * viewport_w;
+            dy = (data[(i - 1) * 2 + 1] - data[(i + 1) * 2 + 1]) * viewport_h;
+        }
+
+        /* Normalize; fall back to horizontal for degenerate cases */
+        const float len = sqrtf(dx * dx + dy * dy);
+        if (len > 1e-6f) { dx /= len; dy /= len; }
+        else             { dx = 1.0f; dy = 0.0f; }
+
+        /* Perpendicular (normal) in pixel space, converted to normalized space.
+         * nxn = -dy * hw / W, nyn = -dx * hw / H (Y negated because pixel Y is flipped). */
+        const float nx = -dy * half_width * inv_w;
+        const float ny = -dx * half_width * inv_h;
+
+        /* Left edge (u=0) and right edge (u=1) */
+        float* v0 = &out[i * 6];
+        v0[0] = x + nx;
+        v0[1] = y + ny;
+        v0[2] = 0.0f;
+
+        float* v1 = &out[i * 6 + 3];
+        v1[0] = x - nx;
+        v1[1] = y - ny;
+        v1[2] = 1.0f;
+    }
+}
