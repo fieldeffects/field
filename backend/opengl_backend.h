@@ -4,7 +4,7 @@
  * OpenGL 3.3 Core rendering backend for the Field GUI framework.
  *
  * Implements the common renderer interface (see comment below) so that
- * field_glfw.h can use either this backend or vulkan_backend.h, selected
+ * field/backend/field_glfw.h can use either this backend or vulkan_backend.h, selected
  * at build time via the LOOM_RENDERER CMake option.
  *
  * The CPU-side scene rendering (Frame pixel buffers in 0xRRGGBBAA) is
@@ -43,7 +43,7 @@
 #include <stdlib.h>
 #include <string.h>
 
-#include "field.h"
+#include "field/field.h"
 
 /* Layer count matching the renderer interface. */
 #define RENDERER_LAYER_COUNT 6
@@ -640,7 +640,7 @@ static void renderer_draw_line_fade(RendererContext* restrict ctx,
 
     /* Stack-allocated expansion buffer: 2 verts/point * 3 floats/vert */
     float expanded[GL_LINE_MAX_POINTS * 2 * 3];
-    ff_expand_polyline_aa(expanded, data, count,
+    field_expand_polyline_aa(expanded, data, count,
                           (float)ctx->width, (float)ctx->height,
                           HALF_WIDTH_PX);
 
@@ -668,10 +668,10 @@ static void renderer_draw_line_fade(RendererContext* restrict ctx,
 
     /* Uniform color: 0xRRGGBBAA → vec4(r, g, b, a) in 0-1 range */
     glUniform4f(ctx->pipeline.line_u_color,
-                (float)ff_extract_byte(color, 3) / 255.0f,
-                (float)ff_extract_byte(color, 2) / 255.0f,
-                (float)ff_extract_byte(color, 1) / 255.0f,
-                (float)ff_extract_byte(color, 0) / 255.0f);
+                (float)field_extract_byte(color, 3) / 255.0f,
+                (float)field_extract_byte(color, 2) / 255.0f,
+                (float)field_extract_byte(color, 1) / 255.0f,
+                (float)field_extract_byte(color, 0) / 255.0f);
 
     /* Fade ramp + AA width: vertex shader uses uFade.x + (gl_VertexID/2)*uFade.y
      * for alpha, uFade.z for the fixed AA transition width. */
@@ -694,7 +694,7 @@ static void renderer_draw_line(RendererContext* restrict ctx,
                                int32_t scissor_l, int32_t scissor_t,
                                uint32_t scissor_w, uint32_t scissor_h)
 {
-    const float a = (float)ff_extract_byte(color, 0) / 255.0f;
+    const float a = (float)field_extract_byte(color, 0) / 255.0f;
     renderer_draw_line_fade(ctx, data, count, color, a, a,
                             scissor_l, scissor_t, scissor_w, scissor_h);
 }

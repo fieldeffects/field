@@ -1,24 +1,43 @@
 /**
  * @file field.h
- * @brief Immediate-mode UI field framework — canvas, entities, widgets, and rendering.
+ * @brief field — standalone immediate-mode 2-D UI library (header-only, backend-free).
  *
- * @details This header implements the core of a graphical modular-synthesizer-style
- * patcher canvas. It provides:
+ * @details field renders into CPU-side @ref Frame layers (32-bit RGBA) and knows
+ * nothing about GPUs, windows, or event loops: it is meant to be attached to any
+ * host program (imgui-style), alongside GPU-rendered content. The host feeds it
+ * input events and per frame reads back either the individual layers (GPU hosts
+ * upload them as textures and composite at @ref Field::bounds) or a single
+ * flattened image via field_composite() (software hosts blit it into their framebuffer).
+ *
+ * It provides:
  * - A layered @ref Field with hit-test stencil buffers for mouse interaction.
  * - @ref Node containers that own arrays of @ref Entity widgets.
- * - Widget types: sliders, encoders, rotaries, checkboxes, buttons, sockets,
- *   textboxes, CRT displays, and nested nodes.
- * - Dispatch tables for per-type init/set/draw/drag/scroll/enter/leave/release.
+ * - Core widget types: sliders, encoders, rotaries, checkboxes, buttons, sockets,
+ *   textboxes, canvas, and nested nodes. Domain widgets (e.g. the oscillograph
+ *   display) are NOT part of the core — plugins live in plugins/ and register
+ *   their own sector type at runtime via field_register_sector() plus an optional
+ *   per-frame hook via field_add_frame_hook(); no core edits needed.
+ * - Dispatch tables for per-type create/free/init/set/draw/drag/scroll/
+ *   enter/leave/release, sized FIELD_SECTOR_MAX (core types occupy [0, ST_LIMIT)).
+ *
+ * Attach flow (per frame):
+ *   1. field_new_frame(field) — runs plugin frame hooks (once per frame)
+ *   2. forward input:  field_hit_test / field_hit_test_down / field_hit_test_up /
+ *                      field_hit_test_drag / field_scroll / field_resize_field
+ *   3. paint:          field_draw_scene(field)
+ *   4. present:        field_layer(field, i) + dirty rects for GPU hosts, or
+ *                      field_composite(field, out, x, y) for software hosts
+ * Construction (C API or s7 script via field_s7.h): fieldCreateField → fieldCreateNode →
+ * fieldCreateEntity(SectorDescriptor) → fieldPlaceNode.
  *
  * Primitive drawing types and functions (Frame, Sprite, shapes, text, colour
- * utilities) live in geometry.h, which is included below.
+ * utilities) live in geometry.h, which is included below. Scripting bindings
+ * live in field_s7.h (requires the host to provide s7).
  *
  * The design is header-only: all functions are defined inline in this file.
- * Rendering targets are @ref Frame buffers (32-bit RGBA pixel arrays); the
- * caller is responsible for blitting the composited layers to the screen.
  *
- * @note The frame loop and graph evaluation are expected to be allocation-free;
- *       this file allocates only during entity/field/node creation and teardown.
+ * @note The frame loop is expected to be allocation-free; this file allocates
+ *       only during entity/field/node creation and teardown.
  */
 
 #pragma  once
@@ -26,12 +45,10 @@
 #include <stddef.h>
 #include <stdint.h>
 #include <assert.h>
-#include <stdint.h>
 #include <string.h>
 #include <stdio.h>
 #include <math.h>
 #include <stdlib.h>
-#include <sys/stat.h>
 #include <stdatomic.h>
 
 #include "geometry.h"
@@ -40,15 +57,20 @@
 //#define DEBUG_OVERLAY
 #ifdef DEBUG_OVERLAY
     /** @brief Atomic flag set by the debug overlay to request a forced repaint. */
-    atomic_bool force_repaint = false;
+    static atomic_bool force_repaint = false;
 #endif
 
-/** @brief Atomic flag to trigger a stream update (e.g. CRT trace redraw). */
-atomic_bool trigger_stream_update = false;
 /** @brief Number of segments used when drawing Bezier spline cords between sockets. */
 constexpr uint_fast32_t SPLINE_SEGMENTS = 32;
 /** @brief Fixed size of the text buffer inside a @ref Textbox extension. */
 constexpr uint_fast32_t TEXTBOX_SIZE = 32;
+/** @brief Capacity of the sector dispatch tables — core types use [0, ST_LIMIT),
+ *         plugins register additional types via field_register_sector(). */
+constexpr uint32_t FIELD_SECTOR_MAX = 32;
+/** @brief Invalid sector type id (returned by field_register_sector on failure). */
+constexpr uint32_t FIELD_SECTOR_INVALID = 0xFFFFFFFFu;
+/** @brief Capacity of the per-frame plugin hook list. */
+constexpr uint32_t FIELD_FRAME_HOOKS_MAX = 8;
 
 /** @brief Root field container — owns layers, nodes, and interaction state. */
 typedef struct Field Field;
@@ -66,8 +88,6 @@ typedef struct Momentary Momentary;
 typedef struct Rotary Rotary;
 /** @brief Extension data for socket (patch-cable) entities. */
 typedef struct Socket Socket;
-/** @brief Extension data for CRT / oscillograph display entities. */
-typedef struct Oscillograph Oscillograph;
 /** @brief Extension data for textbox (label) entities. */
 typedef struct Textbox Textbox;
 /** @brief Extension data for nested-node entities. */
@@ -76,7 +96,7 @@ typedef struct EntityNode EntityNode;
 typedef struct SpriteButton SpriteButton;
 /** @brief A container node holding an array of entities. */
 typedef struct Node Node;
-/** @brief Blueprint used to instantiate an @ref Entity via ffCreateEntity(). */
+/** @brief Blueprint used to instantiate an @ref Entity via fieldCreateEntity(). */
 typedef struct SectorDescriptor SectorDescriptor;
 
 /**
@@ -95,10 +115,9 @@ typedef enum {
     ST_SPRITE_BUTTON,           ///< Button rendered with sprite frames.
     ST_CANVAS,                  ///< Background canvas (grid drawing).
     ST_TEXTBOX,                 ///< Read-only text label.
-    ST_CRT,                     ///< CRT / oscillograph display.
     ST_NODE,                    ///< Nested node (sub-patch container).
 
-    ST_LIMIT                    ///< Sentinel — number of sector types.
+    ST_LIMIT                    ///< Sentinel — number of CORE sector types; plugins register ids >= ST_LIMIT.
 
 } SectorType;
 
@@ -222,7 +241,7 @@ typedef enum: uint32_t {
 /**
  * @brief Node anchor flags — which field (window) borders a node is glued to.
  * @details Combine with bitwise OR and assign to @ref Node::anchors. When the
- *          field is resized (see ff_resize_field()), an anchored edge is pinned
+ *          field is resized (see field_resize_field()), an anchored edge is pinned
  *          to the corresponding window border: the node stretches between two
  *          anchored edges or translates with a single one. NONE keeps the
  *          node's position and size unchanged.
@@ -246,8 +265,8 @@ typedef enum {
 } FieldFlags;
 
 /**
- * @brief Blueprint describing an entity to be created via ffCreateEntity().
- * @details Fill this struct and pass it to ffCreateEntity() to instantiate
+ * @brief Blueprint describing an entity to be created via fieldCreateEntity().
+ * @details Fill this struct and pass it to fieldCreateEntity() to instantiate
  *          a widget inside a @ref Node. Most fields map directly to @ref Entity
  *          or extension-struct fields.
  */
@@ -265,10 +284,31 @@ struct SectorDescriptor {
     char*       label;              ///< Label text (used by ST_TEXTBOX).
     uint32_t    flags;              ///< Behaviour flags (@ref SectorFlags).
     uint32_t    callback_target_id; ///< UID of the entity to receive callbacks.
-    uint32_t    input_x;            ///< UID of the X-input socket (ST_CRT only).
-    uint32_t    input_y;            ///< UID of the Y-input socket (ST_CRT only).
+    uint32_t    aux_x;              ///< Auxiliary UID #1 — interpreted by the plugin that owns this type.
+    uint32_t    aux_y;              ///< Auxiliary UID #2 — interpreted by the plugin that owns this type.
     CallbackEvent callback_event;   ///< Which event triggers the callback.
 };
+
+/** @brief Per-frame plugin hook — called once per field_new_frame(), never per node
+ *         or per pixel. @p data is the opaque pointer passed to field_add_frame_hook(). */
+typedef void (*FieldFrameHook)(Field* restrict, void* data);
+
+/** @brief Handlers for one sector (widget) type — pass to field_register_sector().
+ *  @details Any handler left NULL becomes a no-op. create/free allocate and
+ *           release the type-specific extension struct. */
+typedef struct SectorHandlers {
+    void* (*create)(Entity* restrict, const SectorDescriptor*);
+    void  (*free)(Entity* restrict);
+    void  (*init)(Entity* restrict);
+    void  (*set)(Entity* restrict, int, int);
+    void  (*draw)(Entity* restrict);
+    void  (*drag)(Entity* restrict, int, int);
+    void  (*scroll)(Entity* restrict, int, int);
+    void  (*enter)(Entity* restrict, int, int);
+    void  (*leave)(Entity* restrict, int, int);
+    void  (*release)(Entity* restrict, int, int);
+} SectorHandlers;
+
 
 /**
  * @brief A single widget / entity on the canvas.
@@ -361,21 +401,6 @@ struct Socket {
 };
 
 /**
- * @brief Extension data for CRT / oscillograph display entities (ST_CRT).
- * @details Plots an X-Y trace on a graticule using a ring buffer.
- */
-struct Oscillograph {
-    float**     x;              ///< X input source pointer (pointer to Socket::input).
-    float**     y;              ///< Y input source pointer (pointer to Socket::input).
-    void*       data;           ///< Stream ring buffer (size * 2 floats).
-    Frame*      frame;          ///< CRT frame buffer (graticule + trace).
-    uint32_t    r_head;         ///< Ring buffer valid point count (saturates at size).
-    uint32_t    w_head;         ///< Ring buffer write cursor (float index, wraps at size * 2).
-    uint32_t    size;           ///< Ring buffer capacity in points (default 256).
-    uint32_t    fps;            ///< Target frames per second for streaming redraw.
-};
-
-/**
  * @brief Extension data for textbox / label entities (ST_TEXTBOX).
  */
 struct Textbox {
@@ -439,7 +464,6 @@ struct Field {
     Frame*      layer[CC];          ///< Render layers (see @ref FieldLayer).
     Node*       node;               ///< Node array (node 0 is the root canvas).
     Entity*     pressed;            ///< Currently pressed entity (drag source).
-    Entity*     stream[3];          ///< Streaming entities (e.g. CRT displays).
     uint32_t    current[IP_LIMIT];  ///< Current hit-test result.
     bool        repaint;            ///< Global repaint flag.
     bool        drag;               ///< Sector (node) drag in progress.
@@ -453,14 +477,44 @@ struct Field {
     uint32_t    policy_scale_init;  ///< Initial frame-heap capacity multiplier (2 = 2x).
     uint32_t    policy_scale_num;   ///< Frame-heap grow-step numerator (1).
     uint32_t    policy_scale_den;   ///< Frame-heap grow-step denominator (8 = +1/8).
+    FieldFrameHook frame_hook[FIELD_FRAME_HOOKS_MAX]; ///< Plugin per-frame hooks (run by field_new_frame).
+    void*       frame_hook_data[FIELD_FRAME_HOOKS_MAX]; ///< Opaque data for each frame hook.
+    uint32_t    frame_hooks;        ///< Number of registered frame hooks.
+    uint32_t    min_frame_ms;       ///< Backend wake hint: max frame interval while a plugin is ACTIVELY streaming (0 = wait indefinitely).
 };
+
+/** @brief Register a plugin sector type: appends @p h to the dispatch tables.
+ *  @details Call once at startup, before any entity of the type is created.
+ *           Init-time only — never called from the frame loop, so the table
+ *           mutation is not on a hot path. NULL handlers become no-ops.
+ *  @param h  Handler vtable (read-only).
+ *  @return The new sector type id (>= ST_LIMIT), or FIELD_SECTOR_INVALID if the
+ *          table is full (FIELD_SECTOR_MAX) or @p h is NULL.
+ */
+uint32_t field_register_sector(const SectorHandlers* h);
+
+/** @brief Register a per-frame plugin hook, run once per field_new_frame().
+ *  @param field  Target field.
+ *  @param hook   Hook function (NULL is ignored).
+ *  @param data   Opaque pointer passed back to the hook.
+ *  @return true on success, false if the hook list is full.
+ */
+bool field_add_frame_hook(Field* restrict, FieldFrameHook, void*);
+
+/** @brief Begin a frame: run all registered plugin frame hooks.
+ *  @details Hosts call this once per frame before input/draw (imgui's NewFrame).
+ *           Hooks are one call per frame per plugin — never per node/pixel —
+ *           and may set entity/field repaint flags to schedule a redraw.
+ *  @param field  Target field.
+ */
+void field_new_frame(Field* restrict);
 
 /** @brief Create an entity inside a node from a descriptor.
  *  @param node        Target node.
  *  @param descriptor  Entity blueprint (see @ref SectorDescriptor, read-only).
  *  @return Pointer to the newly created entity, or @c NULL on failure.
  */
-[[nodiscard]] Entity* ffCreateEntity(Node* restrict, const SectorDescriptor*);
+[[nodiscard]] Entity* fieldCreateEntity(Node* restrict, const SectorDescriptor*);
 
 /** @brief Create a new field (canvas).
  *  @param x      Left position in screen coordinates.
@@ -471,12 +525,12 @@ struct Field {
  *  @param flags  Field flags (@ref FieldFlags).
  *  @return Pointer to the newly created field.
  */
-[[nodiscard]] Field*  ffCreateField(uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t);
+[[nodiscard]] Field*  fieldCreateField(uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t);
 
 /** @brief Destroy a field and free all associated resources.
  *  @param field  Field to destroy.
  */
-void    ffDestroyField(Field* restrict);
+void    fieldDestroyField(Field* restrict);
 
 /** @brief Create a new node inside a field.
  *  @param field  Owning field.
@@ -485,7 +539,7 @@ void    ffDestroyField(Field* restrict);
  *  @param size   Initial entity capacity.
  *  @return Pointer to the newly created node.
  */
-[[nodiscard]] static Node* ffCreateNode(Field* restrict, uint32_t, uint32_t, size_t);
+[[nodiscard]] static Node* fieldCreateNode(Field* restrict, uint32_t, uint32_t, size_t);
 
 /** @brief Place a node on the canvas at the given position (makes it visible).
  *  @param field  Owning field.
@@ -493,7 +547,7 @@ void    ffDestroyField(Field* restrict);
  *  @param x      Left position in screen coordinates.
  *  @param y      Top position in screen coordinates.
  */
-static void  ffPlaceNode(Field* restrict, Node* restrict, uint32_t, uint32_t);
+static void  fieldPlaceNode(Field* restrict, Node* restrict, uint32_t, uint32_t);
 
 /** @brief Resize the field to new dimensions and re-anchor its nodes.
  *  @details Resizes every render layer (and the root canvas buffer) to the new
@@ -504,7 +558,7 @@ static void  ffPlaceNode(Field* restrict, Node* restrict, uint32_t, uint32_t);
  *  @param w      New width in pixels.
  *  @param h      New height in pixels.
  */
-void    ff_resize_field(Field* restrict, uint32_t, uint32_t);
+void    field_resize_field(Field* restrict, uint32_t, uint32_t);
 
 /** @brief Resize/move a node so its anchored edges sit on the field borders.
  *  @details Computes the node's new screen rectangle from @ref Node::anchors
@@ -514,34 +568,34 @@ void    ff_resize_field(Field* restrict, uint32_t, uint32_t);
  *  @param field  Owning field.
  *  @param node   Node to re-anchor (must be visible and have an ST_NODE entity).
  */
-static void ff_anchor_node(Field* restrict, Node* restrict);
+static void field_anchor_node(Field* restrict, Node* restrict);
 
 /** @brief Find an entity by its unique ID across all nodes.
  *  @param field  Field to search.
  *  @param id     Entity UID to find (0 returns @c NULL).
  *  @return Pointer to the entity, or @c NULL if not found.
  */
-[[nodiscard]] Entity* ff_find_entity_by_id(Field* restrict, uint32_t);
+[[nodiscard]] Entity* field_find_entity_by_id(Field* restrict, uint32_t);
 
 /** @brief No-op placeholder (reserved). */
-void    ff_empty(void);
+void    field_empty(void);
 
 /** @brief No-op callback — default link fuse for unused callback slots.
  *  @param a  Ignored.
  *  @param b  Ignored.
  */
-void    ff_fuse_link([[maybe_unused]] Entity*, [[maybe_unused]] Entity*);
+void    field_fuse_link([[maybe_unused]] Entity*, [[maybe_unused]] Entity*);
 
 /** @brief Move an entity to new bounds, updating stencil layers.
  *  @param entity  Entity to move.
  *  @param bounds  New bounding box (read-only).
  */
-void    ff_move_entity(Entity* restrict, const ltrb32u* restrict);
+void    field_move_entity(Entity* restrict, const ltrb32u* restrict);
 
 /** @brief Erase an entity (removes from stencil; does not free).
  *  @param entity  Entity to erase.
  */
-void    ff_erase_entity(Entity* restrict);
+void    field_erase_entity(Entity* restrict);
 
 /** @brief Register a modular link (callback) from source to target.
  *  @param source  Source entity (fires the callback).
@@ -549,30 +603,30 @@ void    ff_erase_entity(Entity* restrict);
  *  @param type    Callback event type (@ref CallbackEvent).
  *  @param fn      Callback function.
  */
-void    ff_add_mod_link(Entity*, Entity*, CallbackEvent, void (*)(Entity*, Entity*));
+void    field_add_mod_link(Entity*, Entity*, CallbackEvent, void (*)(Entity*, Entity*));
 
 /** @brief Set the text content of a textbox entity.
  *  @param entity  Textbox entity.
  *  @param text    Null-terminated text (truncated to TEXTBOX_SIZE-1).
  */
-void    ff_set_text_data(Entity* restrict, const char* restrict);
+void    field_set_text_data(Entity* restrict, const char* restrict);
 
 /** @brief Copy a slider's value into a textbox as a formatted string.
  *  @param slider  Source slider entity (read-only).
  *  @param tbox    Target textbox entity.
  */
-static void ff_value_to_textbox(Entity* restrict slider, Entity* restrict tbox);
+static void field_value_to_textbox(Entity* restrict slider, Entity* restrict tbox);
 
 /** @brief Mark the target entity for repaint.
  *  @param _src    Ignored source entity.
  *  @param target  Entity to mark dirty.
  */
-static void ff_set_repaint([[maybe_unused]] Entity* restrict _src, Entity* restrict target);
+static void field_set_repaint([[maybe_unused]] Entity* restrict _src, Entity* restrict target);
 
 /** @brief Draw all dirty entities across all visible nodes.
  *  @param field  Field to render.
  */
-void    ff_draw_scene(Field* restrict);
+void    field_draw_scene(Field* restrict);
 
 /** @brief Handle mouse-button press (hit test + dispatch).
  *  @param field   Target field.
@@ -580,14 +634,14 @@ void    ff_draw_scene(Field* restrict);
  *  @param y       Mouse Y.
  *  @param button  Button/modifier bitmask (@ref ControlModifier).
  */
-void ff_hit_test_down(Field* restrict, int, int, uint32_t);
+void field_hit_test_down(Field* restrict, int, int, uint32_t);
 
 /** @brief Handle mouse drag (forwarded to the pressed entity's drag handler).
  *  @param field  Target field.
  *  @param x      Mouse X.
  *  @param y      Mouse Y.
  */
-void ff_hit_test_drag(Field* restrict, int, int);
+void field_hit_test_drag(Field* restrict, int, int);
 
 /** @brief Handle mouse-button release.
  *  @param field   Target field.
@@ -595,53 +649,271 @@ void ff_hit_test_drag(Field* restrict, int, int);
  *  @param y       Mouse Y.
  *  @param button  Button/modifier bitmask (@ref ControlModifier).
  */
-void ff_hit_test_up  (Field* restrict, int, int, uint32_t);
+void field_hit_test_up  (Field* restrict, int, int, uint32_t);
 
 /** @brief Handle mouse move (hover enter/leave detection).
  *  @param field  Target field.
  *  @param x      Mouse X.
  *  @param y      Mouse Y.
  */
-void ff_hit_test     (Field* restrict, int, int);
+void field_hit_test     (Field* restrict, int, int);
+
+/** @brief Handle mouse-wheel scroll over the field.
+ *  @details Hit-tests at (x, y) and forwards the scroll delta to the entity
+ *           under the cursor via its scroll_entity[] handler. This is the
+ *           input-side half of scrolling — backends just forward wheel events
+ *           here.
+ *  @param field  Target field.
+ *  @param x      Mouse X.
+ *  @param y      Mouse Y.
+ *  @param dx     Scroll delta X.
+ *  @param dy     Scroll delta Y.
+ */
+void field_scroll       (Field* restrict, int, int, int, int);
+
+/** @brief Access a render layer for presentation (GPU hosts upload it as a
+ *         texture; layer order is the @ref FieldLayer enum, bottom to top).
+ *  @param field  Target field.
+ *  @param layer  Layer index (@ref FieldLayer).
+ *  @return The layer's @ref Frame (field-sized; dirty rect in @c frame->dirty
+ *          tells a GPU host which region changed since the last upload).
+ */
+[[nodiscard]] Frame* field_layer(Field* restrict, uint32_t);
+
+/** @brief Flatten all visible layers into a single RGBA frame (software hosts).
+ *  @details Composites layers bottom-to-top (BG, NG, FG, TL, ST, [DO]),
+ *           skipping transparent (zero) pixels, into @p out at offset
+ *           (@p xo, @p yo). @p out may be larger than the field — field content
+ *           lands at the given offset, so the field can sit anywhere inside a
+ *           larger host framebuffer. Use for CPU backends; GPU hosts should
+ *           upload field_layer() frames instead (per-layer dirty rects).
+ *  @param field  Source field.
+ *  @param out    Destination frame (must be initialised; not resized).
+ *  @param xo     X offset of the field inside @p out.
+ *  @param yo     Y offset of the field inside @p out.
+ */
+void field_composite(Field* restrict, Frame* restrict, uint32_t, uint32_t);
 
 /** @brief Disconnect a socket entity from its current connection.
  *  @param entity  Socket entity to disconnect.
  */
-static void ff_disconnect(Entity* restrict);
+static void field_disconnect(Entity* restrict);
 
 #ifdef DEBUG_OVERLAY
 /** @brief Draw the debug overlay with entity diagnostic information.
  *  @param field   Target field.
  *  @param entity  Entity under the cursor (may be @c NULL, read-only).
  */
-static void ff_draw_debug_overlay(Field* restrict, const Entity* restrict);
+static void field_draw_debug_overlay(Field* restrict, const Entity* restrict);
 #endif
-
 /** @name Dispatch tables
- * @brief Function pointer arrays indexed by @ref SectorType.
+ * @brief Function pointer arrays indexed by sector type id, sized FIELD_SECTOR_MAX.
+ * @details Core types occupy [0, ST_LIMIT); plugins append via field_register_sector()
+ *          (see plugins/) — no core changes needed.
  * @{ */
-extern void (*init_entity[])(Entity* restrict);             ///< Per-type initialisation.
-extern void (*set_entity[])(Entity* restrict, int, int);     ///< Per-type press handler.
-extern void (*draw_entity[])(Entity* restrict);              ///< Per-type draw handler.
-extern void (*drag_entity[])(Entity* restrict, int, int);    ///< Per-type drag handler.
-extern void (*scroll_entity[])(Entity* restrict, int, int);  ///< Per-type scroll handler.
-extern void (*enter_entity[])(Entity* restrict, int, int);   ///< Per-type hover-enter handler.
-extern void (*leave_entity[])(Entity* restrict, int, int);   ///< Per-type hover-leave handler.
-extern void (*release_entity[])(Entity* restrict, int, int); ///< Per-type release handler.
+extern void* (*create_entity[FIELD_SECTOR_MAX])(Entity* restrict, const SectorDescriptor*); ///< Per-type extension allocator/filler.
+extern void  (*free_entity[FIELD_SECTOR_MAX])(Entity* restrict);             ///< Per-type extension destructor.
+extern void  (*init_entity[FIELD_SECTOR_MAX])(Entity* restrict);           ///< Per-type initialisation.
+extern void  (*set_entity[FIELD_SECTOR_MAX])(Entity* restrict, int, int);     ///< Per-type press handler.
+extern void  (*draw_entity[FIELD_SECTOR_MAX])(Entity* restrict);              ///< Per-type draw handler.
+extern void  (*drag_entity[FIELD_SECTOR_MAX])(Entity* restrict, int, int);    ///< Per-type drag handler.
+extern void  (*scroll_entity[FIELD_SECTOR_MAX])(Entity* restrict, int, int);  ///< Per-type scroll handler.
+extern void  (*enter_entity[FIELD_SECTOR_MAX])(Entity* restrict, int, int);   ///< Per-type hover-enter handler.
+extern void  (*leave_entity[FIELD_SECTOR_MAX])(Entity* restrict, int, int);   ///< Per-type hover-leave handler.
+extern void  (*release_entity[FIELD_SECTOR_MAX])(Entity* restrict, int, int); ///< Per-type release handler.
+extern uint32_t field_sector_count;  ///< Number of registered sector types (core + plugins).
 /** @} */
 
+/* No-op handlers (defined with the tables at the bottom of this file; prototypes
+ * here so field_sector_tables_init can fill the unused tail slots). */
+static void* field_create_none(Entity* restrict, const SectorDescriptor*);
+static void  field_free_none(Entity* restrict);
+static void  field_init_none(Entity* restrict);
+static void  field_set_none(Entity* restrict, int, int);
+static void  field_draw_none(Entity* restrict);
+static void  field_drag_none(Entity* restrict, int, int);
+static void  field_scroll_none(Entity* restrict, int, int);
+static void  field_enter_none(Entity* restrict, int, int);
+static void  field_leave_none(Entity* restrict, int, int);
+static void  field_release_none(Entity* restrict, int, int);
+
+/** @brief Fill the unused dispatch-table tail [ST_LIMIT, FIELD_SECTOR_MAX) with
+ *         no-ops (idempotent). Called by fieldCreateField() and field_register_sector(). */
+static void field_sector_tables_init(void) {
+    static bool ready = false;
+    if (ready) return;
+    for (uint32_t t = ST_LIMIT; t < FIELD_SECTOR_MAX; ++t) {
+        create_entity[t]  = field_create_none;
+        free_entity[t]    = field_free_none;
+        init_entity[t]    = field_init_none;
+        set_entity[t]     = field_set_none;
+        draw_entity[t]     = field_draw_none;
+        drag_entity[t]     = field_drag_none;
+        scroll_entity[t]   = field_scroll_none;
+        enter_entity[t]    = field_enter_none;
+        leave_entity[t]    = field_leave_none;
+        release_entity[t]  = field_release_none;
+    }
+    ready = true;
+}
+
+/**
+ * @brief Register a plugin sector type (see the declaration above).
+ */
+uint32_t field_register_sector(const SectorHandlers* h) {
+    field_sector_tables_init();
+    if (!h || field_sector_count >= FIELD_SECTOR_MAX) return FIELD_SECTOR_INVALID;
+    const uint32_t t = field_sector_count++;
+    create_entity[t]  = h->create  ? h->create  : field_create_none;
+    free_entity[t]    = h->free    ? h->free    : field_free_none;
+    init_entity[t]    = h->init    ? h->init    : field_init_none;
+    set_entity[t]     = h->set     ? h->set     : field_set_none;
+    draw_entity[t]    = h->draw    ? h->draw    : field_draw_none;
+    drag_entity[t]    = h->drag    ? h->drag    : field_drag_none;
+    scroll_entity[t]  = h->scroll  ? h->scroll  : field_scroll_none;
+    enter_entity[t]   = h->enter   ? h->enter   : field_enter_none;
+    leave_entity[t]   = h->leave   ? h->leave   : field_leave_none;
+    release_entity[t] = h->release ? h->release : field_release_none;
+    return t;
+}
+
+/**
+ * @brief Register a per-frame plugin hook (see the declaration above).
+ */
+bool field_add_frame_hook(Field* restrict field, FieldFrameHook hook, void* data) {
+    if (!hook || field->frame_hooks >= FIELD_FRAME_HOOKS_MAX) return false;
+    field->frame_hook[field->frame_hooks]      = hook;
+    field->frame_hook_data[field->frame_hooks] = data;
+    ++field->frame_hooks;
+    return true;
+}
+
+/**
+ * @brief Begin a frame: run all registered plugin frame hooks once.
+ */
+void field_new_frame(Field* restrict field) {
+    for (uint32_t i = 0; i < field->frame_hooks; ++i)
+        field->frame_hook[i](field, field->frame_hook_data[i]);
+}
+
 /** Entity Lifecycle **********************************************************************************************************/
+
+/** @name Per-type extension creators
+ * @brief Registered into create_entity[] — plugins override their own slot.
+ * @{ */
+
+/** @brief Create the extension for checkbox entities. */
+static void* field_create_checkbox([[maybe_unused]] Entity* restrict entity, const SectorDescriptor* d) {
+    auto ext = (Checkbox*)calloc(1, sizeof(Checkbox));
+    ext->radio_id = d->radio_id;
+    return ext;
+}
+
+/** @brief Create the extension for slider entities. */
+static void* field_create_slider([[maybe_unused]] Entity* restrict entity, const SectorDescriptor* d) {
+    auto ext = (Slider*)calloc(1, sizeof(Slider));
+    ext->type = d->subtype;
+    ext->default_value = d->default_value;
+    ext->step[CP_COARSE] = d->step[CP_COARSE];
+    ext->step[CP_FINE] = d->step[CP_FINE];
+    ext->range[0] = d->range[0];
+    ext->range[1] = d->range[1];
+    ext->inverse = false;
+    return ext;
+}
+
+/** @brief Create the extension for encoder entities. */
+static void* field_create_encoder([[maybe_unused]] Entity* restrict entity, const SectorDescriptor* d) {
+    auto ext = (Encoder*)calloc(1, sizeof(Encoder));
+    ext->type = d->subtype;
+    ext->default_value = d->default_value;
+    ext->step[CP_COARSE] = d->step[CP_COARSE];
+    ext->step[CP_FINE] = d->step[CP_FINE];
+    ext->range[0] = d->range[0];
+    ext->range[1] = d->range[1];
+    ext->inverse = false;
+    return ext;
+}
+
+/** @brief Create the extension for rotary / infinite-slider entities. */
+static void* field_create_rotary([[maybe_unused]] Entity* restrict entity, const SectorDescriptor* d) {
+    auto ext = (Rotary*)calloc(1, sizeof(Rotary));
+    ext->default_value = d->default_value;
+    ext->step[CP_COARSE] = d->step[CP_COARSE];
+    ext->step[CP_FINE] = d->step[CP_FINE];
+    ext->range[0] = d->range[0];
+    ext->range[1] = d->range[1];
+    return ext;
+}
+
+/** @brief Create the extension for socket entities. */
+static void* field_create_socket([[maybe_unused]] Entity* restrict entity, [[maybe_unused]] const SectorDescriptor* d) {
+    auto ext = (Socket*)calloc(1, sizeof(Socket));
+    ext->input = nullptr;
+    ext->output = nullptr;
+    ext->cord = nullptr;
+    ext->connection = nullptr;
+    ext->connected = false;
+    ext->has_data = false;
+    return ext;
+}
+
+/** @brief Create the extension for textbox entities (buffer is embedded). */
+static void* field_create_textbox([[maybe_unused]] Entity* restrict entity, [[maybe_unused]] const SectorDescriptor* d) {
+    return calloc(1, sizeof(Textbox));
+}
+
+/** @brief Create the extension for nested-node entities (frame allocated in init). */
+static void* field_create_node_ext([[maybe_unused]] Entity* restrict entity, [[maybe_unused]] const SectorDescriptor* d) {
+    return calloc(1, sizeof(EntityNode));
+}
+
+/** @brief Create the extension for momentary button entities. */
+static void* field_create_momentary([[maybe_unused]] Entity* restrict entity, [[maybe_unused]] const SectorDescriptor* d) {
+    return calloc(1, sizeof(Momentary));
+}
+
+/** @brief Create the extension for sprite-button entities. */
+static void* field_create_sprite_button([[maybe_unused]] Entity* restrict entity, [[maybe_unused]] const SectorDescriptor* d) {
+    return calloc(1, sizeof(SpriteButton));
+}
+
+/** @brief Default creator — no extension (canvas, and plugin types before registration). */
+static void* field_create_none([[maybe_unused]] Entity* restrict entity, [[maybe_unused]] const SectorDescriptor* d) {
+    return nullptr;
+}
+
+/** @brief Default destructor — extension freed by fieldDestroyField itself. */
+static void field_free_none([[maybe_unused]] Entity* restrict entity) {}
+
+/** @brief Free a socket's cord spline buffer. */
+static void field_free_socket(Entity* restrict entity) {
+    auto ext = (Socket*)entity->extension;
+    if(ext->cord) free(ext->cord);
+}
+
+/** @brief Free a nested node's frame buffer. */
+static void field_free_node_ext(Entity* restrict entity) {
+    auto ext = (EntityNode*)entity->extension;
+    if(ext->frame) {
+        field_frame_flush(ext->frame);
+        free(ext->frame);
+    }
+}
+
+/** @} */
 
 /**
  * @brief Create an entity inside a node from a @ref SectorDescriptor.
  * @details Allocates the entity in the node's contiguous array, initialises
- *          the type-specific extension struct, registers the entity in the
+ *          the type-specific extension struct via create_entity[] (plugins
+ *          hook their own sector type), registers the entity in the
  *          stencil layer, and wires up any callback links.
  * @param node        Target node (must have capacity).
  * @param descriptor  Entity blueprint.
  * @return Pointer to the newly created entity.
  */
-[[nodiscard]] Entity* ffCreateEntity(Node* restrict node, const SectorDescriptor* descriptor) {
+[[nodiscard]] Entity* fieldCreateEntity(Node* restrict node, const SectorDescriptor* descriptor) {
     if (node->entities >= node->capacity) {
         node->capacity = node->capacity * 2 + 4;
         node->at = realloc(node->at, node->capacity * sizeof(Entity));
@@ -664,115 +936,23 @@ extern void (*release_entity[])(Entity* restrict, int, int); ///< Per-type relea
     entity->repaint                  = true;
     entity->flags                    = descriptor->flags;
     entity->visible                  = true;
-    /* The Entity array comes from malloc (ffCreateNode) — every field must be
-     * initialised here; ff_draw_button reads hovered before the first hit
+    /* The Entity array comes from malloc (fieldCreateNode) — every field must be
+     * initialised here; field_draw_button reads hovered before the first hit
      * test pass can set it. */
     entity->hovered                  = false;
     entity->extension                = nullptr;
     entity->parent                   = node;
 
-    switch (descriptor->type) {
-        case ST_CHECKBOX:
-        case ST_SPRITE_CHECKBOX: {
-            entity->extension = (Checkbox*)calloc(1, sizeof(Checkbox));
-            auto ext = (Checkbox*)entity->extension;
-            ext->radio_id = descriptor->radio_id;
-        }
-        break;
-
-        case ST_SLIDER: {
-            entity->extension = (Slider*)calloc(1, sizeof(Slider));
-            auto ext = (Slider*)entity->extension;
-            ext->type = descriptor->subtype;
-            ext->default_value = descriptor->default_value;
-            ext->step[CP_COARSE] = descriptor->step[CP_COARSE];
-            ext->step[CP_FINE] = descriptor->step[CP_FINE];
-            ext->range[0] = descriptor->range[0];
-            ext->range[1] = descriptor->range[1];
-            ext->inverse = false;
-        }
-        break;
-
-        case ST_ENCODER: {
-            entity->extension = (Encoder*)calloc(1, sizeof(Encoder));
-            auto ext = (Encoder*)entity->extension;
-            ext->type = descriptor->subtype;
-            ext->default_value = descriptor->default_value;
-            ext->step[CP_COARSE] = descriptor->step[CP_COARSE];
-            ext->step[CP_FINE] = descriptor->step[CP_FINE];
-            ext->range[0] = descriptor->range[0];
-            ext->range[1] = descriptor->range[1];
-            ext->inverse = false;
-        }
-        break;
-
-        case ST_ROTARY:
-        case ST_SPRITE_INF_SLIDER: {
-            entity->extension = (Rotary*)calloc(1, sizeof(Rotary));
-            auto ext = (Rotary*)entity->extension;
-            ext->default_value = descriptor->default_value;
-            ext->step[CP_COARSE] = descriptor->step[CP_COARSE];
-            ext->step[CP_FINE] = descriptor->step[CP_FINE];
-            ext->range[0] = descriptor->range[0];
-            ext->range[1] = descriptor->range[1];
-        }
-        break;
-
-        case ST_SOCKET: {
-            entity->extension = (Socket*)calloc(1, sizeof(Socket));
-            auto ext = (Socket*)entity->extension;
-            ext->input = nullptr;
-            ext->output = nullptr;
-            ext->cord = nullptr;
-            ext->connection = nullptr;
-            ext->connected = false;
-            ext->has_data = false;
-        }
-        break;
-
-        case ST_CRT: {
-            entity->extension = (Oscillograph*)calloc(1, sizeof(Oscillograph));
-            auto ext = (Oscillograph*)entity->extension;
-            auto xi = ff_find_entity_by_id(node->parent, descriptor->input_x);
-            auto yi = ff_find_entity_by_id(node->parent, descriptor->input_y);
-
-            ext->x = &((Socket*)xi->extension)->input;
-            ext->y = &((Socket*)yi->extension)->input;
-            ext->fps = 60;
-        }
-        break;
-
-        case ST_TEXTBOX: {
-            entity->extension = (Textbox*)calloc(1, sizeof(Textbox));
-        }
-        break;
-
-        case ST_NODE: {
-            entity->extension = (EntityNode*)calloc(1, sizeof(EntityNode));
-        }
-        break;
-
-        case ST_MOMENTARY: {
-            entity->extension = (Momentary*)calloc(1, sizeof(Momentary));
-        }
-        break;
-
-        case ST_SPRITE_BUTTON: {
-            entity->extension = (SpriteButton*)calloc(1, sizeof(SpriteButton));
-        }
-        break;
-
-        default:
-        break;
-
-    }
+    /* Extension allocation is dispatch-table driven so plugins can hook their
+     * own registered sector type without touching this code. */
+    entity->extension = create_entity[entity->type](entity, descriptor);
 
     for(uint32_t i = 0; i < F_CE_LIMIT; ++i) {
-        entity->callback[i] = &ff_fuse_link;
+        entity->callback[i] = &field_fuse_link;
     }
 
     if(!(descriptor->flags & TRANSPARENT)) {
-        ff_draw_ltrb_f (
+        field_draw_ltrb_f (
             &node->buffer,
             &entity->bounds,
             entity->index
@@ -787,13 +967,13 @@ extern void (*release_entity[])(Entity* restrict, int, int); ///< Per-type relea
     }
 
     if(descriptor->callback_target_id) {
-        auto target = ff_find_entity_by_id(node->parent, descriptor->callback_target_id);
+        auto target = field_find_entity_by_id(node->parent, descriptor->callback_target_id);
         if(target) {
 
             if(descriptor->callback_event == F_CE_REPAINT)
-                ff_add_mod_link(entity, target, descriptor->callback_event, ff_set_repaint);
+                field_add_mod_link(entity, target, descriptor->callback_event, field_set_repaint);
             else
-                ff_add_mod_link(entity, target, descriptor->callback_event, ff_value_to_textbox);
+                field_add_mod_link(entity, target, descriptor->callback_event, field_value_to_textbox);
         }
     }
 
@@ -813,7 +993,8 @@ extern void (*release_entity[])(Entity* restrict, int, int); ///< Per-type relea
  * @param flags  Field flags (@ref FieldFlags).
  * @return Pointer to the newly created field.
  */
-[[nodiscard]] Field* ffCreateField(uint32_t x, uint32_t y, uint32_t w, uint32_t h, uint32_t size, uint32_t flags) {
+[[nodiscard]] Field* fieldCreateField(uint32_t x, uint32_t y, uint32_t w, uint32_t h, uint32_t size, uint32_t flags) {
+    field_sector_tables_init();
     Field *field = malloc(sizeof(Field));
 
     field->bounds.l     = x;
@@ -841,30 +1022,28 @@ extern void (*release_entity[])(Entity* restrict, int, int); ///< Per-type relea
     field->current[IP_NODE] = 0;
     field->current[IP_ENTITY] = 0;
     field->pressed      = nullptr;
-    /* The field is malloc'd — stream[] must be zeroed before first use;
-       ff_init_crt only sets stream[0], and readers test every slot. */
-    for(size_t i = 0; i < sizeof(field->stream) / sizeof(field->stream[0]); ++i)
-        field->stream[i] = nullptr;
+    field->frame_hooks  = 0;
+    field->min_frame_ms = 0;
 
     if(true) {
         for(uint32_t i = 0; i < CC; ++i) {
             field->layer[i] = malloc(sizeof(Frame));
             /* Window heap policy: policy_scale_init x the window size at creation
                — resizes within the headroom never reallocate (see
-               ff_frame_resize). */
-            ff_frame_init_cap(field->layer[i], w, h, (size_t)w * h * field->policy_scale_init);
+               field_frame_resize). */
+            field_frame_init_cap(field->layer[i], w, h, (size_t)w * h * field->policy_scale_init);
         }
 
-        ff_frame_clr(field->layer[SC]);
-        ff_frame_clr(field->layer[SN]);
-        ff_frame_fill(field->layer[BG], BACKGROUND);
+        field_frame_clr(field->layer[SC]);
+        field_frame_clr(field->layer[SN]);
+        field_frame_fill(field->layer[BG], BACKGROUND);
     }
 
     /* capacity is size + 1 (root node + size module nodes) — allocate to match,
-       otherwise ffCreateNode writes past the array once all slots are used. */
+       otherwise fieldCreateNode writes past the array once all slots are used. */
     field->node = malloc(field->capacity * sizeof(Node));
     /* Root canvas buffer is window-sized — same policy_scale_init policy as the layers. */
-    ff_frame_init_cap(&field->node->buffer, w, h, (size_t)w * h * field->policy_scale_init);
+    field_frame_init_cap(&field->node->buffer, w, h, (size_t)w * h * field->policy_scale_init);
     field->nodes = 1;
     field->node[0].entities = 1;
     field->node[0].capacity = size;
@@ -877,8 +1056,8 @@ extern void (*release_entity[])(Entity* restrict, int, int); ///< Per-type relea
 
     auto canvas = &field->node[0].at[0];
     /* The canvas entity is built by hand on malloc'd memory, not via
-     * ffCreateEntity — zero it so extension is NULL (ff_release_socket and
-     * ffDestroyField both inspect it) and flags/target[] are defined. */
+     * fieldCreateEntity — zero it so extension is NULL (field_release_socket and
+     * fieldDestroyField both inspect it) and flags/target[] are defined. */
     memset(canvas, 0, sizeof(Entity));
 
     canvas->type = ST_CANVAS;
@@ -886,7 +1065,7 @@ extern void (*release_entity[])(Entity* restrict, int, int); ///< Per-type relea
     canvas->repaint = true;
 
     for(uint32_t i = 0; i < F_CE_LIMIT; ++i) {
-        canvas->callback[i] = &ff_fuse_link;
+        canvas->callback[i] = &field_fuse_link;
     }
 
     return field;
@@ -899,9 +1078,9 @@ extern void (*release_entity[])(Entity* restrict, int, int); ///< Per-type relea
  *          node arrays, and the field struct itself.
  * @param field  Field to destroy (must not be used after this call).
  */
-void ffDestroyField(Field* restrict field) {
+void fieldDestroyField(Field* restrict field) {
     for(uint32_t i = 0; i < CC; ++i) {
-        ff_frame_flush(field->layer[i]);
+        field_frame_flush(field->layer[i]);
         free(field->layer[i]);
     }
     for(uint32_t n = 0; n < field->nodes; ++n) {
@@ -909,42 +1088,15 @@ void ffDestroyField(Field* restrict field) {
             auto s = &field->node[n].at[i];
             if(!s->extension) continue;
 
-            switch(s->type) {
-                case ST_SOCKET: {
-                    auto ext = (Socket*)s->extension;
-                    if(ext->cord) free(ext->cord);
-                }
-                break;
-
-                case ST_NODE: {
-                    auto ext = (EntityNode*)s->extension;
-                    if(ext->frame) {
-                        ff_frame_flush(ext->frame);
-                        free(ext->frame);
-                    }
-                }
-                break;
-
-                case ST_CRT: {
-                    auto ext = (Oscillograph*)s->extension;
-                    if(ext->frame) {
-                        ff_frame_flush(ext->frame);
-                        free(ext->frame);
-                    }
-                    if(ext->data) free(ext->data);
-                }
-                break;
-
-                default:
-                break;
-            }
-
+            /* Type-specific teardown is dispatch-table driven — plugins free
+             * their own resources via free_entity[their type]. */
+            free_entity[s->type](s);
             free(s->extension);
         }
         free(field->node[n].at);
-        /* The node-local stencil buffer (resized by ff_anchor_node) is owned
+        /* The node-local stencil buffer (resized by field_anchor_node) is owned
          * by the node — release it here. */
-        ff_frame_flush(&field->node[n].buffer);
+        field_frame_flush(&field->node[n].buffer);
     }
     free(field->node);
     free(field);
@@ -953,7 +1105,7 @@ void ffDestroyField(Field* restrict field) {
 
 /**
  * @brief Create a new (hidden) node inside a field.
- * @details The node is created invisible; call ffPlaceNode() to position
+ * @details The node is created invisible; call fieldPlaceNode() to position
  *          and show it on the canvas.
  * @param field  Owning field.
  * @param w      Node width in pixels.
@@ -961,7 +1113,7 @@ void ffDestroyField(Field* restrict field) {
  * @param size   Initial entity capacity.
  * @return Pointer to the newly created node.
  */
-[[nodiscard]] static inline Node* ffCreateNode(Field* restrict field, uint32_t w, uint32_t h, size_t size) {
+[[nodiscard]] static inline Node* fieldCreateNode(Field* restrict field, uint32_t w, uint32_t h, size_t size) {
 
     auto index = field->nodes;
 
@@ -981,7 +1133,7 @@ void ffDestroyField(Field* restrict field) {
     
     field->node[index].at = malloc(size * sizeof(Entity));
     /* Node buffers resize with anchored nodes — same policy_scale_init policy. */
-    ff_frame_init_cap(&field->node[index].buffer, w, h, (size_t)w * h * field->policy_scale_init);
+    field_frame_init_cap(&field->node[index].buffer, w, h, (size_t)w * h * field->policy_scale_init);
     
     ++field->nodes;
     return &field->node[index];
@@ -997,12 +1149,12 @@ void ffDestroyField(Field* restrict field) {
  * @param x      Left position in screen coordinates.
  * @param y      Top position in screen coordinates.
  */
-static inline void ffPlaceNode(Field* restrict field, Node* restrict node, uint32_t x, uint32_t y) {
+static inline void fieldPlaceNode(Field* restrict field, Node* restrict node, uint32_t x, uint32_t y) {
     node->visible = true;
-    ff_draw_ltrb_f(node->parent->layer[SN], &(ltrb32u) { .l = x, .t = y, x + node->width, y + node->height }, node->index);
-    ff_frame_copy_at(node->parent->layer[SC], &node->buffer, x, y);
+    field_draw_ltrb_f(node->parent->layer[SN], &(ltrb32u) { .l = x, .t = y, x + node->width, y + node->height }, node->index);
+    field_frame_copy_at(node->parent->layer[SC], &node->buffer, x, y);
     /* SN changed — the canvas grid is drawn around node areas and must be
-     * redrawn. Node 0, entity 0 is the root canvas (see ffCreateField). */
+     * redrawn. Node 0, entity 0 is the root canvas (see fieldCreateField). */
     field->node[0].at[0].repaint = true;
 
     for(uint32_t i = 0; i < node->entities; ++i) {
@@ -1018,7 +1170,7 @@ static inline void ffPlaceNode(Field* restrict field, Node* restrict node, uint3
 
     /* Anchored nodes snap to the window borders immediately at placement. */
     if(node->anchors != NONE)
-        ff_anchor_node(field, node);
+        field_anchor_node(field, node);
 }
 
 /** Entity Utility ************************************************************************************************************/
@@ -1029,7 +1181,7 @@ static inline void ffPlaceNode(Field* restrict field, Node* restrict node, uint3
  * @param id     Entity UID to find (0 returns @c NULL immediately).
  * @return Pointer to the entity, or @c NULL if not found.
  */
-[[nodiscard]] Entity* ff_find_entity_by_id(Field* restrict field, uint32_t id) {
+[[nodiscard]] Entity* field_find_entity_by_id(Field* restrict field, uint32_t id) {
     if(!id) return nullptr;
 
     for(uint32_t n = 0; n < field->nodes; ++n) {
@@ -1040,25 +1192,25 @@ static inline void ffPlaceNode(Field* restrict field, Node* restrict node, uint3
     return nullptr;
 }
 /** @brief No-op placeholder (reserved for future use). */
-void ff_empty() {}
+void field_empty() {}
 
 /** @brief No-op callback — default fuse for unused callback slots.
  *  @param a  Ignored.
  *  @param b  Ignored.
  */
-void ff_fuse_link([[maybe_unused]] Entity* a, [[maybe_unused]] Entity* b) {}
+void field_fuse_link([[maybe_unused]] Entity* a, [[maybe_unused]] Entity* b) {}
 
 /**
  * @brief Move an entity to new bounds, updating the foreground and stencil layers.
  * @param entity  Entity to move.
  * @param bounds  New screen-space bounding box.
  */
-void ff_move_entity(Entity* restrict entity, const ltrb32u* restrict bounds) {
+void field_move_entity(Entity* restrict entity, const ltrb32u* restrict bounds) {
     auto field = entity->parent->parent;
-    ff_draw_ltrb_f(field->layer[FG], &entity->bounds, 0x0);
+    field_draw_ltrb_f(field->layer[FG], &entity->bounds, 0x0);
     if(!(entity->flags & TRANSPARENT)) {
-        ff_draw_ltrb_f(field->layer[SC], &entity->bounds, 0x0);
-        ff_draw_ltrb_f(field->layer[SC], bounds, entity->index);
+        field_draw_ltrb_f(field->layer[SC], &entity->bounds, 0x0);
+        field_draw_ltrb_f(field->layer[SC], bounds, entity->index);
     }
     entity->bounds = *bounds;
 }
@@ -1070,7 +1222,7 @@ void ff_move_entity(Entity* restrict entity, const ltrb32u* restrict bounds) {
  * @param type    Callback event type (@ref CallbackEvent).
  * @param fn      Callback function pointer.
  */
-void ff_add_mod_link(Entity* source, Entity* target, CallbackEvent type, void (*fn)(Entity*, Entity*)) {
+void field_add_mod_link(Entity* source, Entity* target, CallbackEvent type, void (*fn)(Entity*, Entity*)) {
     source->callback[type] = fn;
     source->target[type] = target;
 }
@@ -1080,7 +1232,7 @@ void ff_add_mod_link(Entity* source, Entity* target, CallbackEvent type, void (*
  * @param entity  Textbox entity (must be of type ST_TEXTBOX).
  * @param text    Null-terminated text (truncated to TEXTBOX_SIZE-1 chars).
  */
-void ff_set_text_data(Entity* restrict entity, const char* restrict text) {
+void field_set_text_data(Entity* restrict entity, const char* restrict text) {
     auto ext = (Textbox*)entity->extension;
     strncpy(ext->text, text, TEXTBOX_SIZE - 1);
     ext->text[TEXTBOX_SIZE - 1] = '\0';
@@ -1091,7 +1243,7 @@ void ff_set_text_data(Entity* restrict entity, const char* restrict text) {
  *  @param slider  Source slider/encoder entity.
  *  @param tbox    Target textbox entity.
  */
-static void ff_value_to_textbox(Entity* restrict slider, Entity* restrict tbox) {
+static void field_value_to_textbox(Entity* restrict slider, Entity* restrict tbox) {
     int precision = 2;
     auto ext = (Textbox*)tbox->extension;
     char *text = ext->text;
@@ -1104,7 +1256,7 @@ static void ff_value_to_textbox(Entity* restrict slider, Entity* restrict tbox) 
  *  @param _src    Ignored source entity.
  *  @param target  Entity to mark dirty.
  */
-static inline void ff_set_repaint([[maybe_unused]] Entity* restrict _src, Entity* restrict target) {
+static inline void field_set_repaint([[maybe_unused]] Entity* restrict _src, Entity* restrict target) {
     target->repaint = true;
 }
 
@@ -1120,9 +1272,9 @@ static inline void ff_set_repaint([[maybe_unused]] Entity* restrict _src, Entity
  * @param y       Mouse Y coordinate.
  * @param button  Button/modifier bitmask (@ref ControlModifier).
  */
-void ff_hit_test_down(Field* restrict field, int x, int y, uint32_t button) {
-    auto uide = ff_frame_get(field->layer[SC], x, y);
-    auto uidn = ff_frame_get(field->layer[SN], x, y);
+void field_hit_test_down(Field* restrict field, int x, int y, uint32_t button) {
+    auto uide = field_frame_get(field->layer[SC], x, y);
+    auto uidn = field_frame_get(field->layer[SN], x, y);
     field->current[IP_NODE] = uidn;
     field->current[IP_ENTITY] = uide;
     if(uidn >= field->nodes || uide >= field->node[uidn].entities) return;
@@ -1159,7 +1311,7 @@ void ff_hit_test_down(Field* restrict field, int x, int y, uint32_t button) {
 
     if(p->flags & INTERCON) {
         if(button == RMB) {
-            ff_disconnect(field->pressed);
+            field_disconnect(field->pressed);
         }
         else
             field->connecting = true;
@@ -1171,7 +1323,7 @@ void ff_hit_test_down(Field* restrict field, int x, int y, uint32_t button) {
         if(p->type == ST_NODE) {
             auto ext = (EntityNode*)p->extension;
             ext->staging = true;
-            ff_draw_ltrb_f(
+            field_draw_ltrb_f(
                 p->parent->parent->layer[SN],
                 &p->bounds,
                 0x0
@@ -1198,20 +1350,20 @@ void ff_hit_test_down(Field* restrict field, int x, int y, uint32_t button) {
  *  @param field   Target field.
  *  @param entity  Entity under the cursor (may be @c NULL).
  */
-static inline void ff_draw_debug_overlay(Field* restrict field, const Entity* restrict entity) {
+static inline void field_draw_debug_overlay(Field* restrict field, const Entity* restrict entity) {
     constexpr uint32_t colour = 0xFF'FF'FF'90;
-    ff_frame_fill(field->layer[DO], 0);
+    field_frame_fill(field->layer[DO], 0);
     uint32_t voffset = 10;
     uint32_t vstep = 12;
     uint32_t row = 0;
 
-    ffDrawTextLabel(field->layer[DO], gtFont, 8,    "#", 10, voffset + vstep * row++, 100, 10, colour);
+    fieldDrawTextLabel(field->layer[DO], gtFont, 8,    "#", 10, voffset + vstep * row++, 100, 10, colour);
 
     if(!entity) return;
 
-    // ff_frame_copy_with_alpha(field->layer[DO], field->layer[SC], 0x30);
+    // field_frame_copy_with_alpha(field->layer[DO], field->layer[SC], 0x30);
 
-    ff_draw_rect_o(field->layer[DO], 
+    field_draw_rect_o(field->layer[DO], 
             entity->bounds.l,
             entity->bounds.t, 
             entity->bounds.r,
@@ -1220,49 +1372,38 @@ static inline void ff_draw_debug_overlay(Field* restrict field, const Entity* re
 
     char buffer[128];
     snprintf(buffer, 128, "CONTROL INDEX: %u", entity->index);
-    ffDrawTextLabel(field->layer[DO], gtFont, 8, buffer, 10, voffset + vstep * row++, 100, 10, colour);
+    fieldDrawTextLabel(field->layer[DO], gtFont, 8, buffer, 10, voffset + vstep * row++, 100, 10, colour);
     snprintf(buffer, 128, "CORE TYPE    : %u", entity->core_type);
-    ffDrawTextLabel(field->layer[DO], gtFont, 8, buffer, 10, voffset + vstep * row++, 100, 10, colour);
+    fieldDrawTextLabel(field->layer[DO], gtFont, 8, buffer, 10, voffset + vstep * row++, 100, 10, colour);
     snprintf(buffer, 128, "CONTROL UID  : %x", entity->uid);
-    ffDrawTextLabel(field->layer[DO], gtFont, 8, buffer, 10, voffset + vstep * row++, 100, 10, colour);
+    fieldDrawTextLabel(field->layer[DO], gtFont, 8, buffer, 10, voffset + vstep * row++, 100, 10, colour);
     snprintf(buffer, 128, "NODE INDEX   : %u", entity->parent->index);
-    ffDrawTextLabel(field->layer[DO], gtFont, 8, buffer, 10, voffset + vstep * row++, 100, 10, colour);
+    fieldDrawTextLabel(field->layer[DO], gtFont, 8, buffer, 10, voffset + vstep * row++, 100, 10, colour);
     snprintf(buffer, 128, "NODE UID     : %x", entity->parent->uid);
-    ffDrawTextLabel(field->layer[DO], gtFont, 8, buffer, 10, voffset + vstep * row++, 100, 10, colour);
+    fieldDrawTextLabel(field->layer[DO], gtFont, 8, buffer, 10, voffset + vstep * row++, 100, 10, colour);
     if(entity->type == ST_SOCKET) {
         auto ext = (Socket*)entity->extension;
         snprintf(buffer, 128, "IS CONNECTED : %d", ext->connected);
-        ffDrawTextLabel(field->layer[DO], gtFont, 8, buffer, 10, voffset + vstep * row++, 100, 10, colour);
+        fieldDrawTextLabel(field->layer[DO], gtFont, 8, buffer, 10, voffset + vstep * row++, 100, 10, colour);
         snprintf(buffer, 128, "CONNECTION   : %p", (void*)ext->connection);
-        ffDrawTextLabel(field->layer[DO], gtFont, 8, buffer, 10, voffset + vstep * row++, 100, 10, colour);
+        fieldDrawTextLabel(field->layer[DO], gtFont, 8, buffer, 10, voffset + vstep * row++, 100, 10, colour);
         snprintf(buffer, 128, "HAS DATA     : %d", ext->has_data);
-        ffDrawTextLabel(field->layer[DO], gtFont, 8, buffer, 10, voffset + vstep * row++, 100, 10, colour);
+        fieldDrawTextLabel(field->layer[DO], gtFont, 8, buffer, 10, voffset + vstep * row++, 100, 10, colour);
         if(ext->input) {
             snprintf(buffer, 128, "INPUT        : %f", *ext->input);
-            ffDrawTextLabel(field->layer[DO], gtFont, 8, buffer, 10, voffset + vstep * row++, 100, 10, colour);
+            fieldDrawTextLabel(field->layer[DO], gtFont, 8, buffer, 10, voffset + vstep * row++, 100, 10, colour);
         }
         if(ext->output) {
             snprintf(buffer, 128, "OUTPUT       : %f", *ext->output);
-            ffDrawTextLabel(field->layer[DO], gtFont, 8, buffer, 10, voffset + vstep * row++, 100, 10, colour);
+            fieldDrawTextLabel(field->layer[DO], gtFont, 8, buffer, 10, voffset + vstep * row++, 100, 10, colour);
         }
     }
     snprintf(buffer, 128, "VALUE COARSE : %f", entity->value[0]);
-    ffDrawTextLabel(field->layer[DO], gtFont, 8, buffer, 10, voffset + vstep * row++, 100, 10, colour);
+    fieldDrawTextLabel(field->layer[DO], gtFont, 8, buffer, 10, voffset + vstep * row++, 100, 10, colour);
     snprintf(buffer, 128, "VALUE FINE   : %f", entity->value[1]);
-    ffDrawTextLabel(field->layer[DO], gtFont, 8, buffer, 10, voffset + vstep * row++, 100, 10, colour);
+    fieldDrawTextLabel(field->layer[DO], gtFont, 8, buffer, 10, voffset + vstep * row++, 100, 10, colour);
     snprintf(buffer, 128, "FLAGS        : %b", entity->flags);
-    ffDrawTextLabel(field->layer[DO], gtFont, 8, buffer, 10, voffset + vstep * row++, 100, 10, colour);
-    if(entity->type == ST_CRT) {
-        auto ext = (Oscillograph*)entity->extension;
-        if(ext->x && *ext->x) {
-            snprintf(buffer, 128, "X            : %f", **ext->x);
-            ffDrawTextLabel(field->layer[DO], gtFont, 8, buffer, 10, voffset + vstep * row++, 100, 10, colour);
-        }
-        if(ext->y && *ext->y) {
-            snprintf(buffer, 128, "Y            : %f", **ext->y);
-            ffDrawTextLabel(field->layer[DO], gtFont, 8, buffer, 10, voffset + vstep * row++, 100, 10, colour);
-        }
-    }
+    fieldDrawTextLabel(field->layer[DO], gtFont, 8, buffer, 10, voffset + vstep * row++, 100, 10, colour);
     atomic_store_explicit(&force_repaint, true, memory_order_release);
 }
 #endif
@@ -1277,9 +1418,9 @@ static inline void ff_draw_debug_overlay(Field* restrict field, const Entity* re
  * @param x      Mouse X coordinate.
  * @param y      Mouse Y coordinate.
  */
-void ff_hit_test(Field* restrict field, int x, int y) {
-    auto uid_e = ff_frame_get(field->layer[SC], x, y);
-    auto uid_n = ff_frame_get(field->layer[SN], x, y);
+void field_hit_test(Field* restrict field, int x, int y) {
+    auto uid_e = field_frame_get(field->layer[SC], x, y);
+    auto uid_n = field_frame_get(field->layer[SN], x, y);
 
     if(field->current[IP_ENTITY] != uid_e || field->current[IP_NODE] != uid_n) {
         auto prev_node = field->current[IP_NODE];
@@ -1290,7 +1431,7 @@ void ff_hit_test(Field* restrict field, int x, int y) {
         auto current = &field->node[uid_n].at[uid_e];
 
         #ifdef DEBUG_OVERLAY
-            ff_draw_debug_overlay(field, current);
+            field_draw_debug_overlay(field, current);
         #endif
 
         field->current[IP_ENTITY] = uid_e;
@@ -1309,12 +1450,77 @@ void ff_hit_test(Field* restrict field, int x, int y) {
 }
 
 /**
+ * @brief Handle mouse-wheel scroll over the field.
+ *  @details Hit-tests at (x, y) and forwards the scroll delta to the entity
+ *           under the cursor via its scroll_entity[] handler.
+ *  @param field  Target field.
+ *  @param x      Mouse X coordinate.
+ *  @param y      Mouse Y coordinate.
+ *  @param dx     Scroll delta X.
+ *  @param dy     Scroll delta Y.
+ */
+void field_scroll(Field* restrict field, int x, int y, int dx, int dy) {
+    field_hit_test(field, x, y);
+    if(field->current[IP_ENTITY] != 0) {
+        auto cn = field->current[IP_NODE];
+        auto ce = field->current[IP_ENTITY];
+        if(cn < field->nodes && ce < field->node[cn].entities)
+            scroll_entity[field->node[cn].at[ce].type](&field->node[cn].at[ce], dx, dy);
+    }
+    field->current[IP_ENTITY] = 0;
+    field->repaint = true;
+}
+
+/** Present ******************************************************************************************************************/
+
+/**
+ * @brief Access a render layer for presentation.
+ *  @param field  Target field.
+ *  @param layer  Layer index (@ref FieldLayer).
+ *  @return The layer's @ref Frame (field-sized, with a dirty rect).
+ */
+[[nodiscard]] Frame* field_layer(Field* restrict field, uint32_t layer) {
+    return field->layer[layer];
+}
+
+/**
+ * @brief Flatten all layers into a single RGBA frame at the given offset.
+ *  @details Composites layers bottom-to-top (BG, NG, FG, TL, ST, [DO]),
+ *           skipping transparent (zero) pixels. Zero pixels are the "no draw"
+ *           convention of every layer primitive (see field_frame_copy_at), and
+ *           all palette colours are opaque, so a non-zero copy is exact.
+ *  @param field  Source field.
+ *  @param out    Destination frame (must be initialised; not resized).
+ *  @param xo     X offset of the field inside @p out.
+ *  @param yo     Y offset of the field inside @p out.
+ */
+void field_composite(Field* restrict field, Frame* restrict out, uint32_t xo, uint32_t yo) {
+    static constexpr uint32_t order[] = { BG, NG, FG, TL, ST
+        #ifdef DEBUG_OVERLAY
+            , DO
+        #endif
+    };
+    for(uint32_t li = 0; li < sizeof(order) / sizeof(order[0]); ++li) {
+        const Frame* restrict f = field->layer[order[li]];
+        for(uint32_t y = 0; y < f->height; ++y) {
+            for(uint32_t x = 0; x < f->width; ++x) {
+                const uint32_t px = f->data[x + y * f->width];
+                if(px)
+                    field_frame_set(out, xo + x, yo + y, px);
+            }
+        }
+    }
+    field_frame_mark(out, (int32_t)xo, (int32_t)yo,
+                  (int32_t)(xo + field->width - 1), (int32_t)(yo + field->height - 1));
+}
+
+/**
  * @brief Handle mouse drag: forward to the pressed entity's drag handler.
  * @param field  Target field.
  * @param x      Mouse X coordinate.
  * @param y      Mouse Y coordinate.
  */
-void ff_hit_test_drag(Field* restrict field, int x, int y) {
+void field_hit_test_drag(Field* restrict field, int x, int y) {
     drag_entity[field->pressed->type](field->pressed, x, y);
     field->repaint = true;
 }
@@ -1326,9 +1532,9 @@ void ff_hit_test_drag(Field* restrict field, int x, int y) {
  * @param y       Mouse Y coordinate.
  * @param button  Button/modifier bitmask (@ref ControlModifier).
  */
-void ff_hit_test_up(Field* restrict field, int x, int y, uint32_t button) {
-    auto uid_e = ff_frame_get(field->layer[SC], x, y);
-    auto uid_n = ff_frame_get(field->layer[SN], x, y);
+void field_hit_test_up(Field* restrict field, int x, int y, uint32_t button) {
+    auto uid_e = field_frame_get(field->layer[SC], x, y);
+    auto uid_n = field_frame_get(field->layer[SN], x, y);
     field->current[IP_NODE] = uid_n;
     field->current[IP_ENTITY] = uid_e;
 
@@ -1365,12 +1571,12 @@ void ff_hit_test_up(Field* restrict field, int x, int y, uint32_t button) {
 /** @brief Draw a checkbox widget (filled when checked).
  *  @param entity  Checkbox entity to draw.
  */
-static void ff_draw_checkbox(Entity* restrict entity) {
+static void field_draw_checkbox(Entity* restrict entity) {
     auto field = entity->parent->parent;
-    ff_draw_ltrb_f(field->layer[FG], &entity->bounds, BUTTONS);
-    ff_draw_ltrb_o(field->layer[FG], &entity->bounds, BORDER);
+    field_draw_ltrb_f(field->layer[FG], &entity->bounds, BUTTONS);
+    field_draw_ltrb_o(field->layer[FG], &entity->bounds, BORDER);
     if(entity->value[CP_COARSE] > 0.5f)
-        ff_draw_rect_f(field->layer[FG], entity->bounds.l + GAP, entity->bounds.t + GAP, entity->bounds.r - GAP, entity->bounds.b - GAP, SELECTIONBACKGROUND);
+        field_draw_rect_f(field->layer[FG], entity->bounds.l + GAP, entity->bounds.t + GAP, entity->bounds.r - GAP, entity->bounds.b - GAP, SELECTIONBACKGROUND);
     entity->repaint = false;
 }
 
@@ -1381,7 +1587,7 @@ static void ff_draw_checkbox(Entity* restrict entity) {
  *          F_CE_REPAINT callback. Clears the global repaint flag afterwards.
  * @param field  Field to render.
  */
-void ff_draw_scene(Field* restrict field) {
+void field_draw_scene(Field* restrict field) {
     for(uint32_t n = 0; n < field->nodes; ++n) {
         if(!field->node[n].visible) continue;
         for(uint32_t i = 0; i < field->node[n].entities; ++i) {
@@ -1400,7 +1606,7 @@ void ff_draw_scene(Field* restrict field) {
  *  @param x       Mouse X (unused).
  *  @param y       Mouse Y (unused).
  */
-static void ff_set_checkbox(Entity* restrict entity, [[maybe_unused]] int x, [[maybe_unused]] int y) {
+static void field_set_checkbox(Entity* restrict entity, [[maybe_unused]] int x, [[maybe_unused]] int y) {
     auto coarse = &entity->value[CP_COARSE];
     auto ext = (Checkbox*)entity->extension;
     if(entity->flags & RADIO) {
@@ -1416,7 +1622,6 @@ static void ff_set_checkbox(Entity* restrict entity, [[maybe_unused]] int x, [[m
                     if((r->flags & RADIO) && ext->radio_id == id && r != entity) {
                         r->value[CP_COARSE] = 0.0f;
                         r->repaint = true;
-                        printf("Turned off : %d\n", r->index);
                     }
                 }
             }
@@ -1438,7 +1643,7 @@ static void ff_set_checkbox(Entity* restrict entity, [[maybe_unused]] int x, [[m
  *  @param x       Mouse X coordinate.
  *  @param y       Mouse Y coordinate.
  */
-static void ff_set_slider(Entity* restrict entity, int x, int y) {
+static void field_set_slider(Entity* restrict entity, int x, int y) {
     const float v = 0.1f;
     const auto coarse = &entity->value[CP_COARSE];
     const auto fine = &entity->value[CP_FINE];
@@ -1477,13 +1682,13 @@ static void ff_set_slider(Entity* restrict entity, int x, int y) {
 /** @brief Draw a slider widget (supports subtypes SS_A, SS_B, SS_C).
  *  @param entity  Slider entity to draw.
  */
-static void ff_draw_slider(Entity* restrict entity) {
+static void field_draw_slider(Entity* restrict entity) {
     auto ext = (Slider*)entity->extension;
     auto coarse = &entity->value[CP_COARSE];
     auto fine = &entity->value[CP_FINE];
     auto field = entity->parent->parent;
-    ff_draw_ltrb_f(field->layer[FG], &entity->bounds, BUTTONS);
-    ff_draw_ltrb_o(field->layer[FG], &entity->bounds, BORDER);
+    field_draw_ltrb_f(field->layer[FG], &entity->bounds, BUTTONS);
+    field_draw_ltrb_o(field->layer[FG], &entity->bounds, BORDER);
 
     float frac = (*coarse - ext->range[0]) / (ext->range[1] - ext->range[0]);
 
@@ -1492,12 +1697,12 @@ static void ff_draw_slider(Entity* restrict entity) {
             if(entity->flags & VERTICAL) {
                 int h   = entity->bounds.b - entity->bounds.t - GRIP * 2 - GAP * 2;
                 int pos = (int)((1.0f - frac) * (float)h) + entity->bounds.t + GRIP + GAP;
-                ff_draw_rect_f(field->layer[FG], entity->bounds.l + GAP, pos - GRIP,
+                field_draw_rect_f(field->layer[FG], entity->bounds.l + GAP, pos - GRIP,
                             entity->bounds.r - GAP, pos + GRIP, HIGHLIGHT);
             } else {
                 int w   = entity->bounds.r - entity->bounds.l - GRIP * 2 - GAP * 2;
                 int pos = (int)(frac * (float)w) + entity->bounds.l + GRIP + GAP;
-                ff_draw_rect_f(field->layer[FG], pos - GRIP, entity->bounds.t + GAP,
+                field_draw_rect_f(field->layer[FG], pos - GRIP, entity->bounds.t + GAP,
                             pos + GRIP, entity->bounds.b - GAP, HIGHLIGHT);
             }
             break;
@@ -1506,12 +1711,12 @@ static void ff_draw_slider(Entity* restrict entity) {
             if(entity->flags & VERTICAL) {
                 int h   = entity->bounds.b - entity->bounds.t - GAP * 2;
                 int pos = (int)((1.0f - frac) * (float)h) + entity->bounds.t + GAP;
-                ff_draw_rect_f(field->layer[FG], entity->bounds.l + GAP, pos,
+                field_draw_rect_f(field->layer[FG], entity->bounds.l + GAP, pos,
                             entity->bounds.r - GAP, entity->bounds.b - GAP, HIGHLIGHT);
             } else {
                 int w   = entity->bounds.r - entity->bounds.l - GAP * 2;
                 int pos = (int)(frac * (float)w) + entity->bounds.l + GAP;
-                ff_draw_rect_f(field->layer[FG], entity->bounds.l + GAP, entity->bounds.t + GAP,
+                field_draw_rect_f(field->layer[FG], entity->bounds.l + GAP, entity->bounds.t + GAP,
                             pos, entity->bounds.b - GAP, HIGHLIGHT);
             }
             break;
@@ -1525,11 +1730,11 @@ static void ff_draw_slider(Entity* restrict entity) {
                 int cy = entity->bounds.t + GAP + (int)((1.0f - zero_frac) * (float)h);
                 int vy = entity->bounds.t + GAP + (int)((1.0f - frac) * (float)h);
                 if(vy < cy) {
-                    ff_draw_rect_f(field->layer[FG], entity->bounds.l + GAP, vy,
+                    field_draw_rect_f(field->layer[FG], entity->bounds.l + GAP, vy,
                                 entity->bounds.r - GAP, cy, HIGHLIGHT);
                 } 
                 else if(vy > cy) {
-                    ff_draw_rect_f(field->layer[FG], entity->bounds.l + GAP, cy,
+                    field_draw_rect_f(field->layer[FG], entity->bounds.l + GAP, cy,
                                 entity->bounds.r - GAP, vy, HIGHLIGHT);
                 }
             } 
@@ -1538,11 +1743,11 @@ static void ff_draw_slider(Entity* restrict entity) {
                 int cx = entity->bounds.l + GAP + (int)(zero_frac * (float)w);
                 int vx = entity->bounds.l + GAP + (int)(frac * (float)w);
                 if(vx > cx) {
-                    ff_draw_rect_f(field->layer[FG], cx + 1, entity->bounds.t + GAP,
+                    field_draw_rect_f(field->layer[FG], cx + 1, entity->bounds.t + GAP,
                                 vx, entity->bounds.b - GAP, HIGHLIGHT);
                 } 
                 else if(vx < cx) {
-                    ff_draw_rect_f(field->layer[FG], vx, entity->bounds.t + GAP,
+                    field_draw_rect_f(field->layer[FG], vx, entity->bounds.t + GAP,
                                 cx - 1, entity->bounds.b - GAP, HIGHLIGHT);
                 }
             }
@@ -1561,7 +1766,7 @@ static void ff_draw_slider(Entity* restrict entity) {
  *  @param x       Scroll delta X (unused).
  *  @param y       Scroll delta Y.
  */
-static void ff_scroll_slider(Entity* restrict entity, [[maybe_unused]] int x, int y) {
+static void field_scroll_slider(Entity* restrict entity, [[maybe_unused]] int x, int y) {
     auto fine = &entity->value[CP_FINE];
     auto coarse = &entity->value[CP_COARSE];
     auto ext = (Slider*)entity->extension;
@@ -1588,7 +1793,7 @@ static void ff_scroll_slider(Entity* restrict entity, [[maybe_unused]] int x, in
  *  @param x       Mouse X coordinate.
  *  @param y       Mouse Y coordinate.
  */
-static void ff_set_encoder(Entity* restrict entity, int x, int y) {
+static void field_set_encoder(Entity* restrict entity, int x, int y) {
     const float v = 0.1f;
     const auto coarse = &entity->value[CP_COARSE];
     const auto fine = &entity->value[CP_FINE];
@@ -1633,13 +1838,13 @@ static void ff_set_encoder(Entity* restrict entity, int x, int y) {
 /** @brief Draw an encoder widget (bar fill, respecting inverse state).
  *  @param entity  Encoder entity to draw.
  */
-static void ff_draw_encoder(Entity* restrict entity) {
+static void field_draw_encoder(Entity* restrict entity) {
     auto ext = (Encoder*)entity->extension;
     auto coarse = &entity->value[CP_COARSE];
     auto fine = &entity->value[CP_FINE];
     auto field = entity->parent->parent;
-    ff_draw_ltrb_f(field->layer[FG], &entity->bounds, BUTTONS);
-    ff_draw_ltrb_o(field->layer[FG], &entity->bounds, BORDER);
+    field_draw_ltrb_f(field->layer[FG], &entity->bounds, BUTTONS);
+    field_draw_ltrb_o(field->layer[FG], &entity->bounds, BORDER);
 
     float frac = (*coarse - ext->range[0]) / (ext->range[1] - ext->range[0]);
 
@@ -1648,11 +1853,11 @@ static void ff_draw_encoder(Entity* restrict entity) {
         if(ext->inverse) {
             frac = 1.0f - frac;
             int pos = (int)((1.0f - frac) * (float)h) + entity->bounds.t + GAP;
-            ff_draw_rect_f(field->layer[FG], entity->bounds.l + GAP, entity->bounds.t + GAP,
+            field_draw_rect_f(field->layer[FG], entity->bounds.l + GAP, entity->bounds.t + GAP,
                         entity->bounds.r - GAP, pos, HIGHLIGHT);
         } else {
             int pos = (int)((1.0f - frac) * (float)h) + entity->bounds.t + GAP;
-            ff_draw_rect_f(field->layer[FG], entity->bounds.l + GAP, pos,
+            field_draw_rect_f(field->layer[FG], entity->bounds.l + GAP, pos,
                         entity->bounds.r - GAP, entity->bounds.b - GAP, HIGHLIGHT);
         }
     } 
@@ -1662,7 +1867,7 @@ static void ff_draw_encoder(Entity* restrict entity) {
         if(ext->inverse) {
             frac = 1.0f - frac;
             pos = (int)(frac * (float)w) + entity->bounds.l + GAP;
-            ff_draw_rect_f(field->layer[FG], 
+            field_draw_rect_f(field->layer[FG], 
                         pos, 
                         entity->bounds.t + GAP,
                         entity->bounds.r - GAP, 
@@ -1670,7 +1875,7 @@ static void ff_draw_encoder(Entity* restrict entity) {
                         HIGHLIGHT);
         }
         else {
-            ff_draw_rect_f(field->layer[FG], 
+            field_draw_rect_f(field->layer[FG], 
                         entity->bounds.l + GAP, 
                         entity->bounds.t + GAP,
                         pos, 
@@ -1687,7 +1892,7 @@ static void ff_draw_encoder(Entity* restrict entity) {
  *  @param x       Mouse X (used for cursor tracking).
  *  @param y       Scroll delta.
  */
-static void ff_scroll_encoder(Entity* restrict entity, int x, int y) {
+static void field_scroll_encoder(Entity* restrict entity, int x, int y) {
     const auto coarse = &entity->value[CP_COARSE];
     const auto fine = &entity->value[CP_FINE];
     auto ext = (Encoder*)entity->extension;
@@ -1731,16 +1936,16 @@ static void ff_scroll_encoder(Entity* restrict entity, int x, int y) {
 /** @brief Draw a button widget (highlights on hover, accent when active).
  *  @param entity  Button entity to draw.
  */
-static void ff_draw_button(Entity* restrict entity) {
+static void field_draw_button(Entity* restrict entity) {
     auto field = entity->parent->parent;
-    ff_draw_ltrb_f(field->layer[FG], &entity->bounds, BUTTONS);
-    ff_draw_ltrb_o(field->layer[FG], &entity->bounds, BORDER);
+    field_draw_ltrb_f(field->layer[FG], &entity->bounds, BUTTONS);
+    field_draw_ltrb_o(field->layer[FG], &entity->bounds, BORDER);
 
     if(entity->hovered)
-        ff_draw_rect_f(field->layer[FG], entity->bounds.l + GAP, entity->bounds.t + GAP, entity->bounds.r - GAP, entity->bounds.b - GAP, ACTIVE);
+        field_draw_rect_f(field->layer[FG], entity->bounds.l + GAP, entity->bounds.t + GAP, entity->bounds.r - GAP, entity->bounds.b - GAP, ACTIVE);
 
     if(entity->value[CP_COARSE] > 0.5f)
-        ff_draw_rect_f(field->layer[FG], entity->bounds.l + GAP, entity->bounds.t + GAP, entity->bounds.r - GAP, entity->bounds.b - GAP, ACCENT);
+        field_draw_rect_f(field->layer[FG], entity->bounds.l + GAP, entity->bounds.t + GAP, entity->bounds.r - GAP, entity->bounds.b - GAP, ACCENT);
 
     entity->repaint = false;
 }
@@ -1748,13 +1953,13 @@ static void ff_draw_button(Entity* restrict entity) {
 /** @brief Draw a rotary knob (selects sprite frame based on value).
  *  @param entity  Rotary entity to draw.
  */
-static void ff_draw_rotary(Entity* restrict entity) {
+static void field_draw_rotary(Entity* restrict entity) {
     auto field = entity->parent->parent;
     auto ext = (Rotary*)entity->extension;
     const auto range = ext->range[1] - ext->range[0];
     Sprite* spr = ext->sprite;
     const int f = ((entity->value[CP_COARSE] - ext->range[0]) / range) * spr->nframes;
-    ff_frame_copy_at(field->layer[FG], &spr->data[f], entity->bounds.l, entity->bounds.t);
+    field_frame_copy_at(field->layer[FG], &spr->data[f], entity->bounds.l, entity->bounds.t);
 
     entity->repaint = false;
 }
@@ -1764,7 +1969,7 @@ static void ff_draw_rotary(Entity* restrict entity) {
  *  @param x       Mouse X coordinate.
  *  @param y       Mouse Y coordinate.
  */
-static void ff_set_rotary(Entity* restrict entity, int x, int y) {
+static void field_set_rotary(Entity* restrict entity, int x, int y) {
     auto field = entity->parent->parent;
     auto coarse = &entity->value[CP_COARSE];
     auto ext = (Rotary*)entity->extension;
@@ -1786,7 +1991,7 @@ static void ff_set_rotary(Entity* restrict entity, int x, int y) {
  *  @param x       Mouse X coordinate.
  *  @param y       Mouse Y coordinate.
  */
-static void ff_set_sprite_inf_slider(Entity* restrict entity, int x, int y) {
+static void field_set_sprite_inf_slider(Entity* restrict entity, int x, int y) {
     auto field = entity->parent->parent;
     auto coarse = &entity->value[CP_COARSE];
     auto ext = (Rotary*)entity->extension;
@@ -1808,7 +2013,7 @@ static void ff_set_sprite_inf_slider(Entity* restrict entity, int x, int y) {
  *  @param x       Mouse X (unused).
  *  @param y       Mouse Y (unused).
  */
-static void ff_set_button(Entity* restrict entity, [[maybe_unused]] int x, [[maybe_unused]] int y) {
+static void field_set_button(Entity* restrict entity, [[maybe_unused]] int x, [[maybe_unused]] int y) {
     auto coarse = &entity->value[CP_COARSE];
     if(*coarse < 0.5f) *coarse = 1.0f;
     else *coarse = 0.0f;
@@ -1820,7 +2025,7 @@ static void ff_set_button(Entity* restrict entity, [[maybe_unused]] int x, [[may
  *  @param x       Mouse X (unused).
  *  @param y       Mouse Y (unused).
  */
-static void ff_release_button(Entity* restrict entity, [[maybe_unused]] int x, [[maybe_unused]] int y) {
+static void field_release_button(Entity* restrict entity, [[maybe_unused]] int x, [[maybe_unused]] int y) {
     auto field = entity->parent->parent;
     auto pressed = field->pressed; 
     auto coarse = &pressed->value[CP_COARSE];
@@ -1838,7 +2043,7 @@ static void ff_release_button(Entity* restrict entity, [[maybe_unused]] int x, [
 /** @brief Draw a sprite button (selects frame based on on/off state).
  *  @param entity  Sprite-button or sprite-checkbox entity.
  */
-static void ff_draw_sprite_button(Entity* restrict entity) {
+static void field_draw_sprite_button(Entity* restrict entity) {
     auto field = entity->parent->parent;
     Sprite* spr;
     if(entity->type == ST_SPRITE_CHECKBOX)
@@ -1847,9 +2052,9 @@ static void ff_draw_sprite_button(Entity* restrict entity) {
         spr = ((SpriteButton*)entity->extension)->sprite;
 
     if(entity->value[CP_COARSE] > 0.5f)
-        ff_frame_copy_at(field->layer[FG], &spr->data[1], entity->bounds.l, entity->bounds.t);
+        field_frame_copy_at(field->layer[FG], &spr->data[1], entity->bounds.l, entity->bounds.t);
     else
-        ff_frame_copy_at(field->layer[FG], &spr->data[0], entity->bounds.l, entity->bounds.t);
+        field_frame_copy_at(field->layer[FG], &spr->data[0], entity->bounds.l, entity->bounds.t);
 
     entity->repaint = false;
 }
@@ -1857,7 +2062,7 @@ static void ff_draw_sprite_button(Entity* restrict entity) {
 /** @brief Initialise a socket entity (allocates the Bezier cord buffer).
  *  @param entity  Socket entity to initialise.
  */
-static void ff_init_socket(Entity* restrict entity) {
+static void field_init_socket(Entity* restrict entity) {
     auto ext = (Socket*)entity->extension;
     ext->cord = (float*)calloc(SPLINE_SEGMENTS * 2, sizeof(float));
 }
@@ -1867,7 +2072,7 @@ static void ff_init_socket(Entity* restrict entity) {
  *  @param x       Mouse X (unused).
  *  @param y       Mouse Y (unused).
  */
-static void ff_set_socket(Entity* restrict entity, [[maybe_unused]] int x, [[maybe_unused]] int y) {
+static void field_set_socket(Entity* restrict entity, [[maybe_unused]] int x, [[maybe_unused]] int y) {
     auto coarse = &entity->value[CP_COARSE];
     if(*coarse < 0.5f) *coarse = 1.0f;
     else *coarse = 0.0f;
@@ -1877,7 +2082,7 @@ static void ff_set_socket(Entity* restrict entity, [[maybe_unused]] int x, [[may
 /** @brief Draw a socket as a coloured circle (teal=input, red=output).
  *  @param entity  Socket entity to draw.
  */
-static void ff_draw_socket(Entity* restrict entity) {
+static void field_draw_socket(Entity* restrict entity) {
     auto field = entity->parent->parent;
     // Continuous-space centre — pixel i spans [i, i+1), so the geometric
     // centre of [bounds.l, bounds.r) is their midpoint. This gives the AA
@@ -1888,8 +2093,8 @@ static void ff_draw_socket(Entity* restrict entity) {
     const float r_inner = (float)entity->width * 0.25f;
     const auto color = entity->core_type == F_CT_OUTPUT ? SOCKET_OUT : SOCKET_IN;
 
-    ff_draw_sdf_circle_fill(field->layer[FG], cx, cy, r_outer, color);
-    ff_draw_sdf_circle_fill(field->layer[FG], cx, cy, r_inner, BUTTONS);
+    field_draw_sdf_circle_fill(field->layer[FG], cx, cy, r_outer, color);
+    field_draw_sdf_circle_fill(field->layer[FG], cx, cy, r_inner, BUTTONS);
     entity->repaint = false;
 }
 
@@ -1901,7 +2106,7 @@ static void ff_draw_socket(Entity* restrict entity) {
  *  @param t  Parameter (0.0–1.0).
  *  @return Interpolated point on the curve.
  */
-[[nodiscard]] static inline point ff_interpolate_bezier(point a, point b, point c, point d, float t) [[reproducible]]
+[[nodiscard]] static inline point field_interpolate_bezier(point a, point b, point c, point d, float t) [[reproducible]]
 {
     const float ti = 1.0f - t;
     const float tsq = t * t;
@@ -1927,7 +2132,7 @@ static void ff_draw_socket(Entity* restrict entity) {
  *  @param x       Mouse X coordinate.
  *  @param y       Mouse Y coordinate.
  */
-static void ff_drag_socket(Entity* restrict entity, int x, int y)
+static void field_drag_socket(Entity* restrict entity, int x, int y)
 {
     auto field = entity->parent->parent;
     auto ext = (Socket*)entity->extension;
@@ -1991,13 +2196,13 @@ static void ff_drag_socket(Entity* restrict entity, int x, int y)
     const float inc = 1.0f / (float)(SPLINE_SEGMENTS - 1) ;
     float t = 0.0;
 
-    const auto uva = ff_screen_to_uv(a.x, a.y, o->width, o->height);
-    const auto uvb = ff_screen_to_uv(b.x, b.y, o->width, o->height);
-    const auto uvc = ff_screen_to_uv(c.x, c.y, o->width, o->height);
-    const auto uvd = ff_screen_to_uv(d.x, d.y, o->width, o->height);
+    const auto uva = field_screen_to_uv(a.x, a.y, o->width, o->height);
+    const auto uvb = field_screen_to_uv(b.x, b.y, o->width, o->height);
+    const auto uvc = field_screen_to_uv(c.x, c.y, o->width, o->height);
+    const auto uvd = field_screen_to_uv(d.x, d.y, o->width, o->height);
 
     for(uint32_t i = 0, j = 0; i < SPLINE_SEGMENTS; i++) {
-        point uvp = ff_interpolate_bezier(uva, uvb, uvc, uvd, t);
+        point uvp = field_interpolate_bezier(uva, uvb, uvc, uvd, t);
 
         ext->cord[j++] = uvp.x;
         ext->cord[j++] = uvp.y;
@@ -2014,7 +2219,7 @@ static void ff_drag_socket(Entity* restrict entity, int x, int y)
  *  @param x       Target X coordinate.
  *  @param y       Target Y coordinate.
  */
-static void ff_drag_cord(Entity* restrict entity, int x, int y)
+static void field_drag_cord(Entity* restrict entity, int x, int y)
 {
     auto ext = (Socket*)entity->extension;
     if(ext->connected) {
@@ -2066,13 +2271,13 @@ static void ff_drag_cord(Entity* restrict entity, int x, int y)
     const float inc = 1.0f / (float)(SPLINE_SEGMENTS - 1) ;
     float t = 0.0;
 
-    const auto uva = ff_screen_to_uv(a.x, a.y, o->width, o->height);
-    const auto uvb = ff_screen_to_uv(b.x, b.y, o->width, o->height);
-    const auto uvc = ff_screen_to_uv(c.x, c.y, o->width, o->height);
-    const auto uvd = ff_screen_to_uv(d.x, d.y, o->width, o->height);
+    const auto uva = field_screen_to_uv(a.x, a.y, o->width, o->height);
+    const auto uvb = field_screen_to_uv(b.x, b.y, o->width, o->height);
+    const auto uvc = field_screen_to_uv(c.x, c.y, o->width, o->height);
+    const auto uvd = field_screen_to_uv(d.x, d.y, o->width, o->height);
 
     for(uint32_t i = 0, j = 0; i < SPLINE_SEGMENTS; i++) {
-        point uvp = ff_interpolate_bezier(uva, uvb, uvc, uvd, t);
+        point uvp = field_interpolate_bezier(uva, uvb, uvc, uvd, t);
 
         ext->cord[j++] = uvp.x;
         ext->cord[j++] = uvp.y;
@@ -2092,7 +2297,7 @@ static void ff_drag_cord(Entity* restrict entity, int x, int y)
  *  @return @c true if the connection was established, @c false if the
  *          core types are incompatible (e.g. input→input).
  */
-[[nodiscard]] inline static bool ff_connect(Entity* restrict source, Entity* restrict target) {
+[[nodiscard]] inline static bool field_connect(Entity* restrict source, Entity* restrict target) {
     auto ext_s = (Socket*)source->extension;
     auto ext_t = (Socket*)target->extension;
 
@@ -2119,7 +2324,7 @@ static void ff_drag_cord(Entity* restrict entity, int x, int y)
             prev_conn_ext->connected = false;
         }
     }
-    ff_drag_cord(source, target->bounds.l + target->width / 2, target->bounds.t + target->height / 2);
+    field_drag_cord(source, target->bounds.l + target->width / 2, target->bounds.t + target->height / 2);
     ext_s->connected = true;
     ext_t->connected = true;
     ext_s->connection = target;
@@ -2136,7 +2341,7 @@ static void ff_drag_cord(Entity* restrict entity, int x, int y)
  *           state on both ends, and frees cord spline data.
  *  @param entity  Socket entity to disconnect.
  */
-inline static void ff_disconnect(Entity* restrict entity) {
+inline static void field_disconnect(Entity* restrict entity) {
     auto ext = (Socket*)entity->extension;
     auto target = ext->connection;
 
@@ -2174,33 +2379,33 @@ inline static void ff_disconnect(Entity* restrict entity) {
  *  @param x       Mouse X coordinate.
  *  @param y       Mouse Y coordinate.
  */
-static void ff_release_socket(Entity* restrict entity, int x, int y) {
+static void field_release_socket(Entity* restrict entity, int x, int y) {
     auto field = entity->parent->parent;
-    auto target_uid = ff_frame_get(field->layer[SC], x, y);
-    auto target_nid = ff_frame_get(field->layer[SN], x, y);
+    auto target_uid = field_frame_get(field->layer[SC], x, y);
+    auto target_nid = field_frame_get(field->layer[SN], x, y);
     if(target_nid >= field->nodes || target_uid >= field->node[target_nid].entities) return;
     auto target = &field->node[target_nid].at[target_uid];
 
     if(target->type != ST_SOCKET) {
-        ff_disconnect(entity);
+        field_disconnect(entity);
         return;
     }
 
     auto target_ext = (Socket*)target->extension;
-    if(target_ext->connected) ff_disconnect(target);
-    if(ff_connect(entity, target)) return;
-    ff_disconnect(entity);
+    if(target_ext->connected) field_disconnect(target);
+    if(field_connect(entity, target)) return;
+    field_disconnect(entity);
 }
 
 /** @brief Initialise a nested-node entity (allocates the node's frame buffer).
  *  @param entity  Node entity to initialise.
  */
-static void ff_init_node(Entity* restrict entity) {
+static void field_init_node(Entity* restrict entity) {
     auto ext = (EntityNode*)entity->extension;
     auto field = entity->parent->parent;
     ext->frame = (Frame*)calloc(1, sizeof(Frame));
-    /* Resized by ff_anchor_node with the window — policy_scale_init policy. */
-    ff_frame_init_cap(ext->frame, entity->width, entity->height,
+    /* Resized by field_anchor_node with the window — policy_scale_init policy. */
+    field_frame_init_cap(ext->frame, entity->width, entity->height,
                       (size_t)entity->width * entity->height * field->policy_scale_init);
 }
 
@@ -2209,7 +2414,7 @@ static void ff_init_node(Entity* restrict entity) {
  *  @param x       Mouse X (unused).
  *  @param y       Mouse Y (unused).
  */
-static void ff_set_node(Entity* restrict entity, [[maybe_unused]] int x, [[maybe_unused]] int y) {
+static void field_set_node(Entity* restrict entity, [[maybe_unused]] int x, [[maybe_unused]] int y) {
     entity->repaint = true;
 }
 
@@ -2217,12 +2422,12 @@ static void ff_set_node(Entity* restrict entity, [[maybe_unused]] int x, [[maybe
  *  @param entity  Entity to test.
  *  @return @c true if any pixel in the entity's bounds belongs to a different node.
  */
-[[nodiscard]] static inline bool ff_has_overlap(const Entity* restrict entity) {
+[[nodiscard]] static inline bool field_has_overlap(const Entity* restrict entity) {
     auto field = entity->parent->parent;
     const auto l = field->layer[SN];
     for(uint32_t y = entity->bounds.t; y < entity->bounds.b; ++y) {
         for(uint32_t x = entity->bounds.l; x < entity->bounds.r; ++x) {
-            auto v = ff_frame_get(l, x, y);
+            auto v = field_frame_get(l, x, y);
             if(v && v != entity->parent->index)
                 return true;
         }
@@ -2233,19 +2438,19 @@ static void ff_set_node(Entity* restrict entity, [[maybe_unused]] int x, [[maybe
 /** @brief Draw a node background (filled rect with border, or staging outline).
  *  @param entity  Node entity to draw.
  */
-static void ff_draw_node(Entity* restrict entity) {
+static void field_draw_node(Entity* restrict entity) {
     if(entity->visible) {
         auto field = entity->parent->parent;
         auto ext = (EntityNode*)entity->extension;
         auto l = ext->staging ? ST : NG;
 
         if(l == ST) {
-            ff_frame_clr(field->layer[l]);
-            ff_draw_ltrb_o(field->layer[l], &entity->bounds, ff_has_overlap(entity) ? ERROR : HIGHLIGHT);
+            field_frame_clr(field->layer[l]);
+            field_draw_ltrb_o(field->layer[l], &entity->bounds, field_has_overlap(entity) ? ERROR : HIGHLIGHT);
         }
         else {
-            ff_draw_ltrb_f(field->layer[l], &entity->bounds, SECONDBACKGROUND);
-            ff_draw_ltrb_o(field->layer[l], &entity->bounds, BORDER);
+            field_draw_ltrb_f(field->layer[l], &entity->bounds, SECONDBACKGROUND);
+            field_draw_ltrb_o(field->layer[l], &entity->bounds, BORDER);
         }
         entity->repaint = false;
     }
@@ -2256,7 +2461,7 @@ static void ff_draw_node(Entity* restrict entity) {
  *  @param x       Mouse X coordinate.
  *  @param y       Mouse Y coordinate.
  */
-static void ff_drag_node(Entity* restrict entity, int x, int y)
+static void field_drag_node(Entity* restrict entity, int x, int y)
 {
     auto field = entity->parent->parent;
     bool moved = false;
@@ -2299,10 +2504,10 @@ static void ff_drag_node(Entity* restrict entity, int x, int y)
  *  @param x       Mouse X (unused).
  *  @param y       Mouse Y (unused).
  */
-static void ff_release_node(Entity* restrict entity, [[maybe_unused]] int x, [[maybe_unused]] int y)
+static void field_release_node(Entity* restrict entity, [[maybe_unused]] int x, [[maybe_unused]] int y)
 {
     auto field = entity->parent->parent;
-    auto overlap = ff_has_overlap(entity);
+    auto overlap = field_has_overlap(entity);
 
     ltrb32u ir = {
         .l = field->memory[SP_LT_PRESS].x, 
@@ -2313,19 +2518,19 @@ static void ff_release_node(Entity* restrict entity, [[maybe_unused]] int x, [[m
 
     if(overlap) { 
         entity->bounds = ir;
-        ff_draw_ltrb_f(field->layer[SN], &ir, entity->parent->index);
-        ff_draw_ltrb_f(field->layer[NG], &ir, 0x0);
+        field_draw_ltrb_f(field->layer[SN], &ir, entity->parent->index);
+        field_draw_ltrb_f(field->layer[NG], &ir, 0x0);
 
         for(uint32_t i = 0; i < entity->parent->entities; ++i) {
             entity->parent->at[i].repaint = true;
         }
     }
     else {
-        ff_draw_ltrb_f(field->layer[SN], &ir, 0x0);
-        ff_draw_ltrb_f(field->layer[SN], &entity->bounds, entity->parent->index);
+        field_draw_ltrb_f(field->layer[SN], &ir, 0x0);
+        field_draw_ltrb_f(field->layer[SN], &entity->bounds, entity->parent->index);
 
-        ff_draw_ltrb_f(field->layer[NG], &ir, 0x0);
-        ff_draw_ltrb_f(field->layer[TL], &ir, 0x0);
+        field_draw_ltrb_f(field->layer[NG], &ir, 0x0);
+        field_draw_ltrb_f(field->layer[TL], &ir, 0x0);
 
         int dx = entity->bounds.l - field->memory[SP_LT_PRESS].x;
         int dy = entity->bounds.t - field->memory[SP_LT_PRESS].y;
@@ -2341,7 +2546,7 @@ static void ff_release_node(Entity* restrict entity, [[maybe_unused]] int x, [[m
                 .b = child->bounds.b + dy
             };
 
-            ff_move_entity(child, &r); 
+            field_move_entity(child, &r); 
 
             if(child->type == ST_SOCKET) {
                 auto child_ext = (Socket*)child->extension;
@@ -2349,10 +2554,10 @@ static void ff_release_node(Entity* restrict entity, [[maybe_unused]] int x, [[m
                     auto target = child_ext->connection;
                     auto target_ext = (Socket*)target->extension;
                     if(child_ext->has_data) {
-                        ff_drag_cord(child, target->bounds.l + target->width / 2, target->bounds.t + target->height / 2);
+                        field_drag_cord(child, target->bounds.l + target->width / 2, target->bounds.t + target->height / 2);
                     }
                     else if(target_ext->has_data) {
-                        ff_drag_cord(target, child->bounds.l + child->width / 2, child->bounds.t + child->height / 2);
+                        field_drag_cord(target, child->bounds.l + child->width / 2, child->bounds.t + child->height / 2);
                     }
                 }
             }
@@ -2361,7 +2566,7 @@ static void ff_release_node(Entity* restrict entity, [[maybe_unused]] int x, [[m
         }
     }
 
-    ff_frame_clr(field->layer[ST]);
+    field_frame_clr(field->layer[ST]);
     field->staging = false;
     auto ext = (EntityNode*)entity->extension;
     ext->staging = false;
@@ -2391,7 +2596,7 @@ static void ff_release_node(Entity* restrict entity, [[maybe_unused]] int x, [[m
  * @param field  Owning field.
  * @param node   Node to re-anchor (visible, with an ST_NODE entity).
  */
-static void ff_anchor_node(Field* restrict field, Node* restrict node) {
+static void field_anchor_node(Field* restrict field, Node* restrict node) {
     /* The ST_NODE (frame) entity's bounds are the node's screen rectangle. */
     Entity* frame_entity = nullptr;
     for(uint32_t i = 0; i < node->entities; ++i) {
@@ -2462,28 +2667,28 @@ static void ff_anchor_node(Field* restrict field, Node* restrict node) {
         .r = old.r > rect.r ? old.r : rect.r,
         .b = old.b > rect.b ? old.b : rect.b,
     };
-    ff_draw_ltrb_f(field->layer[NG], &uni, 0x0);
-    ff_draw_ltrb_f(field->layer[TL], &uni, 0x0);
-    ff_draw_ltrb_f(field->layer[FG], &uni, 0x0);
-    ff_draw_ltrb_f(field->layer[SC], &uni, 0x0);
-    ff_draw_ltrb_f(field->layer[SN], &uni, 0x0);
+    field_draw_ltrb_f(field->layer[NG], &uni, 0x0);
+    field_draw_ltrb_f(field->layer[TL], &uni, 0x0);
+    field_draw_ltrb_f(field->layer[FG], &uni, 0x0);
+    field_draw_ltrb_f(field->layer[SC], &uni, 0x0);
+    field_draw_ltrb_f(field->layer[SN], &uni, 0x0);
     if(field->staging)
-        ff_draw_ltrb_f(field->layer[ST], &uni, 0x0);
+        field_draw_ltrb_f(field->layer[ST], &uni, 0x0);
 
     /* Resize the node's local stencil buffer (entity indices are node-local and
      * unaffected by the resize) and the frame entity's own buffer. */
-    ff_frame_resize(&node->buffer, new_w, new_h, field->policy_scale_num, field->policy_scale_den);
+    field_frame_resize(&node->buffer, new_w, new_h, field->policy_scale_num, field->policy_scale_den);
     auto frame_ext = (EntityNode*)frame_entity->extension;
     if(frame_ext && frame_ext->frame)
-        ff_frame_resize(frame_ext->frame, new_w, new_h, field->policy_scale_num, field->policy_scale_den);
+        field_frame_resize(frame_ext->frame, new_w, new_h, field->policy_scale_num, field->policy_scale_den);
 
     node->width  = new_w;
     node->height = new_h;
 
     /* Stencils: node id over the new rectangle, entity ids re-copied from the
      * resized local buffer (covers both the moved and grown/shrunk cases). */
-    ff_draw_ltrb_f(field->layer[SN], &rect, node->index);
-    ff_frame_copy_at(field->layer[SC], &node->buffer, rect.l, rect.t);
+    field_draw_ltrb_f(field->layer[SN], &rect, node->index);
+    field_frame_copy_at(field->layer[SC], &node->buffer, rect.l, rect.t);
 
     /* The frame entity takes the new rectangle; children follow the delta. */
     frame_entity->bounds  = rect;
@@ -2508,10 +2713,10 @@ static void ff_anchor_node(Field* restrict field, Node* restrict node) {
                     auto target = child_ext->connection;
                     auto target_ext = (Socket*)target->extension;
                     if(child_ext->has_data)
-                        ff_drag_cord(child, target->bounds.l + target->width / 2,
+                        field_drag_cord(child, target->bounds.l + target->width / 2,
                                      target->bounds.t + target->height / 2);
                     else if(target_ext->has_data)
-                        ff_drag_cord(target, child->bounds.l + child->width / 2,
+                        field_drag_cord(target, child->bounds.l + child->width / 2,
                                      child->bounds.t + child->height / 2);
                 }
             }
@@ -2520,7 +2725,7 @@ static void ff_anchor_node(Field* restrict field, Node* restrict node) {
     }
 
     /* SN changed — the canvas grid is drawn around node areas and must be
-     * redrawn (same as ffPlaceNode / ff_release_node). */
+     * redrawn (same as fieldPlaceNode / field_release_node). */
     field->node[0].at[0].repaint = true;
     field->repaint = true;
 }
@@ -2531,8 +2736,8 @@ static void ff_anchor_node(Field* restrict field, Node* restrict node) {
  *          preserved, grown area cleared), then re-anchors every visible node
  *          with @ref Node::anchors != NONE to the new window borders. The
  *          hit-test stencils (SC/SN) are then rebuilt from the nodes' local
- *          stencil buffers, because ff_frame_resize crops on shrink — a node
- *          that was off-screen loses its stencil IDs and ff_draw_scene never
+ *          stencil buffers, because field_frame_resize crops on shrink — a node
+ *          that was off-screen loses its stencil IDs and field_draw_scene never
  *          re-stamps them. Cord splines and oscillograph trace points are
  *          stored in window-normalised UVs, so they are re-dragged / rescaled
  *          into the new window space to keep their screen positions. All
@@ -2543,11 +2748,8 @@ static void ff_anchor_node(Field* restrict field, Node* restrict node) {
  * @param w      New width in pixels (0 is ignored).
  * @param h      New height in pixels (0 is ignored).
  */
-void ff_resize_field(Field* restrict field, uint32_t w, uint32_t h) {
+void field_resize_field(Field* restrict field, uint32_t w, uint32_t h) {
     if(w == 0 || h == 0) return;
-
-    const uint32_t old_w = field->width;
-    const uint32_t old_h = field->height;
 
     field->width     = w;
     field->height    = h;
@@ -2555,24 +2757,24 @@ void ff_resize_field(Field* restrict field, uint32_t w, uint32_t h) {
     field->bounds.b  = field->bounds.t + h;
 
     for(uint32_t i = 0; i < CC; ++i)
-        ff_frame_resize(field->layer[i], w, h, field->policy_scale_num, field->policy_scale_den);
-    ff_frame_resize(&field->node[0].buffer, w, h, field->policy_scale_num, field->policy_scale_den);
+        field_frame_resize(field->layer[i], w, h, field->policy_scale_num, field->policy_scale_den);
+    field_frame_resize(&field->node[0].buffer, w, h, field->policy_scale_num, field->policy_scale_den);
 
     /* Node 0 is the root canvas — never anchored. */
     for(uint32_t n = 1; n < field->nodes; ++n) {
         if(!field->node[n].visible) continue;
         if(field->node[n].anchors == NONE) continue;
-        ff_anchor_node(field, &field->node[n]);
+        field_anchor_node(field, &field->node[n]);
     }
 
     /* Rebuild the hit-test stencils. SC/SN are a pure function of the
      * visible nodes: SN is the ST_NODE frame rect stamped with the node
      * index, SC is the node-local entity stencil (node->buffer) copied at
-     * the frame position — the same stamping ffPlaceNode/ff_anchor_node do.
+     * the frame position — the same stamping fieldPlaceNode/field_anchor_node do.
      * Node 0 is the canvas and is not stamped: SC/SN value 0 means "no
      * entity/node" and hit-tests resolve it to the root canvas. */
-    ff_frame_clr(field->layer[SC]);
-    ff_frame_clr(field->layer[SN]);
+    field_frame_clr(field->layer[SC]);
+    field_frame_clr(field->layer[SN]);
     for(uint32_t n = 1; n < field->nodes; ++n) {
         if(!field->node[n].visible) continue;
 
@@ -2586,16 +2788,16 @@ void ff_resize_field(Field* restrict field, uint32_t w, uint32_t h) {
         }
         if(!frame_entity) continue;
 
-        ff_draw_ltrb_f(field->layer[SN], &frame_entity->bounds, n);
-        ff_frame_copy_at(field->layer[SC], &field->node[n].buffer,
+        field_draw_ltrb_f(field->layer[SN], &frame_entity->bounds, n);
+        field_frame_copy_at(field->layer[SC], &field->node[n].buffer,
                         frame_entity->bounds.l, frame_entity->bounds.t);
     }
 
     /* Re-drag established cords. Splines are stored in window-normalised UVs
-     * (ff_screen_to_uv at drag time), so after a resize they map to different
+     * (field_screen_to_uv at drag time), so after a resize they map to different
      * screen positions and detach from their sockets. Recompute from the
      * current socket centres with the new window size — the same re-drag
-     * ff_anchor_node/ff_release_node do when a node moves. A connection owns
+     * field_anchor_node/field_release_node do when a node moves. A connection owns
      * exactly one cord (the has_data end); re-drag from that end. */
     for(uint32_t n = 0; n < field->nodes; ++n) {
         if(!field->node[n].visible) continue;
@@ -2607,31 +2809,11 @@ void ff_resize_field(Field* restrict field, uint32_t w, uint32_t h) {
             auto target = ext->connection;
             auto target_ext = (Socket*)target->extension;
             if(ext->has_data)
-                ff_drag_cord(entity, target->bounds.l + target->width / 2,
+                field_drag_cord(entity, target->bounds.l + target->width / 2,
                              target->bounds.t + target->height / 2);
             else if(target_ext->has_data)
-                ff_drag_cord(target, entity->bounds.l + entity->width / 2,
+                field_drag_cord(target, entity->bounds.l + entity->width / 2,
                              entity->bounds.t + entity->height / 2);
-        }
-    }
-
-    /* Rescale oscillograph ring buffers. Trace points are stored in
-     * window-normalised UVs, fed per frame with the current window size
-     * (see the stream feed in field_glfw.h), so stored history maps to
-     * different screen positions after a resize. X is proportional
-     * (screen = uv * W) but Y is flipped (screen = H * (1 - uv)), so the
-     * rescale is multiplicative in X and affine in Y — the trace keeps its
-     * screen position, and new samples are fed with the new size. */
-    for(size_t s = 0; s < sizeof(field->stream) / sizeof(field->stream[0]); ++s) {
-        if(!field->stream[s]) continue;
-        auto ext = (Oscillograph*)field->stream[s]->extension;
-        if(!ext->data || !ext->size) continue;
-        const float kx = (float)old_w / (float)w;
-        const float ky = (float)old_h / (float)h;
-        auto buf = (float*)ext->data;
-        for(uint32_t i = 0; i < ext->size * 2; i += 2) {
-            buf[i]     *= kx;
-            buf[i + 1]  = 1.0f - ky * (1.0f - buf[i + 1]);
         }
     }
 
@@ -2647,7 +2829,7 @@ void ff_resize_field(Field* restrict field, uint32_t w, uint32_t h) {
 /** @brief Initialise a textbox entity (no-op — buffer is embedded in the struct).
  *  @param entity  Textbox entity (unused).
  */
-static void ff_init_textbox([[maybe_unused]] Entity* restrict entity) {
+static void field_init_textbox([[maybe_unused]] Entity* restrict entity) {
     // Text buffer is embedded in the Textbox extension, nothing to allocate
     (void)entity;
 }
@@ -2657,21 +2839,21 @@ static void ff_init_textbox([[maybe_unused]] Entity* restrict entity) {
  *  @param x       Mouse X (unused).
  *  @param y       Mouse Y (unused).
  */
-static void ff_set_textbox(Entity* restrict entity, [[maybe_unused]] int x, [[maybe_unused]] int y) {
+static void field_set_textbox(Entity* restrict entity, [[maybe_unused]] int x, [[maybe_unused]] int y) {
     entity->repaint = true;
 }
 
 /** @brief Draw a textbox: renders the text label on the text layer.
  *  @param entity  Textbox entity to draw.
  */
-static void ff_draw_textbox(Entity* restrict entity) {
+static void field_draw_textbox(Entity* restrict entity) {
     auto field = entity->parent->parent;
-    ff_draw_ltrb_f(field->layer[TL], &entity->bounds, 0);
+    field_draw_ltrb_f(field->layer[TL], &entity->bounds, 0);
     auto ext = (Textbox*)entity->extension;
     char *text = ext->text;
     auto offset_y = (entity->height - 8) / 2;
 
-    ffDrawTextLabel(
+    fieldDrawTextLabel(
         field->layer[TL],
         gtFont,
         8,
@@ -2686,334 +2868,260 @@ static void ff_draw_textbox(Entity* restrict entity) {
     entity->repaint = false;
 }
 
-/** @brief Draw a CRT graticule (grid lines, minor ticks, and dotted reference lines).
- *  @param frame   Target frame.
- *  @param colour  32-bit RGBA colour for the grid.
- *  @param vdiv    Number of major vertical divisions.
- *  @param hdiv    Number of major horizontal divisions.
- */
-static void ff_draw_graticule(Frame* restrict frame, uint32_t colour, uint32_t vdiv, uint32_t hdiv) {
-    const float W = (float)frame->width;
-    const float H = (float)frame->height;
-
-    const float stepX = W / (float)vdiv;
-    const float stepY = H / (float)hdiv;
-    const float step  = stepX < stepY ? stepX : stepY;
-
-    const float gridW = step * (float)vdiv;
-    const float gridH = step * (float)hdiv;
-
-    const float hgap = (W - gridW) * 0.5f;
-    const float vgap = (H - gridH) * 0.5f;
-
-    const float cx = hgap + gridW * 0.5f;
-    const float cy = vgap + gridH * 0.5f;
-
-    const float sub = step / 5.0f;
-
-    // Major vertical lines
-    const uint32_t y0 = (uint32_t)(vgap + 0.5f);
-    const uint32_t y1 = (uint32_t)(vgap + gridH - 0.5f);
-    for (uint32_t i = 0; i <= vdiv; ++i) {
-        auto x = (uint32_t)(hgap + (float)i * step + 0.5f);
-        if (x >= frame->width) x = frame->width - 1;
-        ff_draw_line_v(frame, x, y0, y1, colour);
-    }
-
-    // Major horizontal lines
-    const uint32_t x0 = (uint32_t)(hgap + 0.5f);
-    const uint32_t x1 = (uint32_t)(hgap + gridW - 0.5f);
-    for (uint32_t i = 0; i <= hdiv; ++i) {
-        auto y = (uint32_t)(vgap + (float)i * step + 0.5f);
-        if (y >= frame->height) y = frame->height - 1;
-        ff_draw_line_h(frame, y, x0, x1, colour);
-    }
-
-    // Minor vertical ticks
-    const float tickH = step * 0.2f;
-    const uint32_t ty0 = (uint32_t)(cy - tickH + 0.5f);
-    const uint32_t ty1 = (uint32_t)(cy + tickH - 0.5f);
-    for (uint32_t i = 0; i < vdiv * 5; ++i) {
-        auto x = (uint32_t)(hgap + (float)i * sub + 0.5f);
-        if (x >= frame->width) x = frame->width - 1;
-        ff_draw_line_v(frame, x, ty0, ty1, colour);
-    }
-
-    // Minor horizontal ticks
-    const float tickW = step * 0.2f;
-    const uint32_t tx0 = (uint32_t)(cx - tickW + 0.5f);
-    const uint32_t tx1 = (uint32_t)(cx + tickW - 0.5f);
-    for (uint32_t i = 0; i < hdiv * 5; ++i) {
-        auto y = (uint32_t)(vgap + (float)i * sub + 0.5f);
-        if (y >= frame->height) y = frame->height - 1;
-        ff_draw_line_h(frame, y, tx0, tx1, colour);
-    }
-
-    // Dotted lines at ±2.4 divisions
-    const float dottedOffset = step * 2.4f;
-    const auto yt = (size_t)(cy - dottedOffset + 0.5f);
-    const auto yb = (size_t)(cy + dottedOffset + 0.5f);
-
-    for (uint32_t i = 0; i < vdiv * 5; ++i) {
-        auto x = (size_t)(hgap + (float)i * sub + 0.5f);
-        if (x >= frame->width) x = frame->width - 1;
-        ff_frame_set(frame, x, yt, colour);
-        ff_frame_set(frame, x, yb, colour);
-    }
-}
-
-/** @brief Initialise a CRT entity (allocates frame, draws graticule, registers stream).
- *  @param entity  CRT entity to initialise.
- */
-static void ff_init_crt(Entity* restrict entity) {
-    auto ext = (Oscillograph*)entity->extension;
-    auto field = entity->parent->parent;
-    ext->frame = (Frame*)malloc(sizeof(Frame));
-    ff_frame_init_cap(ext->frame, entity->width, entity->height,
-                      (size_t)entity->width * entity->height * field->policy_scale_init);
-    ff_draw_graticule(ext->frame, BACKGROUND, 10, 8);
-
-    ext->size = 32;
-    ext->data = (float*)calloc(ext->size * 2, sizeof(float));
-    ext->r_head = 0;
-    ext->w_head = 0;
-
-    entity->parent->parent->stream[0] = entity;
-}
-
-/** @brief Handle CRT press (marks for repaint).
- *  @param entity  CRT entity.
- *  @param x       Mouse X (unused).
- *  @param y       Mouse Y (unused).
- */
-static void ff_set_crt(Entity* restrict entity, [[maybe_unused]] int x, [[maybe_unused]] int y) {
-    entity->repaint = true;
-}
-
-/** @brief Draw a CRT display (copies the CRT frame buffer to the foreground layer).
- *  @param entity  CRT entity to draw.
- */
-static void ff_draw_crt(Entity* restrict entity) {
-    auto field = entity->parent->parent;
-    auto ext = (Oscillograph*)entity->extension;
-    ff_draw_ltrb_f(field->layer[FG], &entity->bounds, BUTTONS);
-    ff_frame_copy_at(field->layer[FG], ext->frame, entity->bounds.l, entity->bounds.t);
-
-    entity->repaint = false;
-}
-
 /** @brief Draw the canvas background grid (minor and major lines).
  *  @param entity  Canvas entity (node 0, entity 0).
  */
-static void ff_draw_canvas(Entity* restrict entity)
+static void field_draw_canvas(Entity* restrict entity)
 {
     auto field = entity->parent->parent;
-    ff_frame_fill(field->layer[BG], BACKGROUND);
+    field_frame_fill(field->layer[BG], BACKGROUND);
     uint32_t major = 4;
     if(true) {
             
         for(uint32_t x = field->step, l = 1; x < field->layer[BG]->width; x += field->step) {
             for(uint32_t y = 0; y < field->layer[BG]->height; ++y) {
-                if(!ff_frame_get(field->layer[SN], x, y))
-                    ff_frame_set(field->layer[BG], x, y, l ? MINOR : MAJOR);
+                if(!field_frame_get(field->layer[SN], x, y))
+                    field_frame_set(field->layer[BG], x, y, l ? MINOR : MAJOR);
             }
             if(++l >= major) l = 0;
         }
    
         for(uint32_t y = field->step, l = 1; y < field->layer[BG]->height; y += field->step) {
             for(uint32_t x = 0; x < field->layer[BG]->width; ++x) {
-                if(!ff_frame_get(field->layer[SN], x, y))
-                    ff_frame_set(field->layer[BG], x, y, l ? MINOR : MAJOR);
+                if(!field_frame_get(field->layer[SN], x, y))
+                    field_frame_set(field->layer[BG], x, y, l ? MINOR : MAJOR);
             }
             if(++l >= major) l = 0;
         }
     }
     /* The grid depends only on the SN stencil, not on hover — it must be
      * redrawn only when SN changes (node placed / drag started / released).
-     * Sites that modify SN set this flag; see ffPlaceNode, ff_hit_test_down
-     * and ff_release_node. */
+     * Sites that modify SN set this flag; see fieldPlaceNode, field_hit_test_down
+     * and field_release_node. */
     entity->repaint = false;
 }
 
 /** Dispatch Tables ***********************************************************************************************************/
 
+/** @brief Number of registered sector types (core [0, ST_LIMIT) + plugin types). */
+uint32_t field_sector_count = ST_LIMIT;
+
+/**
+ * @brief Dispatch table: per-type extension creators.
+ * @details Indexed by sector type id. Called by fieldCreateEntity() to allocate
+ *          and fill the type-specific extension. Types without a registered
+ *          creator default to field_create_none.
+ */
+void* (*create_entity[FIELD_SECTOR_MAX])(Entity* restrict, const SectorDescriptor*) = {
+    [ST_SLIDER]                 = field_create_slider,
+    [ST_ENCODER]                = field_create_encoder,
+    [ST_ROTARY]                 = field_create_rotary,
+    [ST_SPRITE_INF_SLIDER]      = field_create_rotary,
+    [ST_SOCKET]                 = field_create_socket,
+    [ST_CHECKBOX]               = field_create_checkbox,
+    [ST_MOMENTARY]              = field_create_momentary,
+    [ST_SPRITE_CHECKBOX]        = field_create_checkbox,
+    [ST_SPRITE_BUTTON]          = field_create_sprite_button,
+    [ST_CANVAS]                 = field_create_none,
+    [ST_TEXTBOX]                = field_create_textbox,
+    [ST_NODE]                   = field_create_node_ext,
+};
+
+/**
+ * @brief Dispatch table: per-type extension destructors.
+ * @details Indexed by @ref SectorType. Called by fieldDestroyField() before the
+ *          extension itself is freed.
+ */
+void (*free_entity[FIELD_SECTOR_MAX])(Entity* restrict) = {
+    [ST_SLIDER]                 = field_free_none,
+    [ST_ENCODER]                = field_free_none,
+    [ST_ROTARY]                 = field_free_none,
+    [ST_SPRITE_INF_SLIDER]      = field_free_none,
+    [ST_SOCKET]                 = field_free_socket,
+    [ST_CHECKBOX]               = field_free_none,
+    [ST_MOMENTARY]              = field_free_none,
+    [ST_SPRITE_CHECKBOX]        = field_free_none,
+    [ST_SPRITE_BUTTON]          = field_free_none,
+    [ST_CANVAS]                 = field_free_none,
+    [ST_TEXTBOX]                = field_free_none,
+    [ST_NODE]                   = field_free_node_ext,
+};
+
 /** @brief No-op init handler for entity types that need no initialisation. */
-static inline void ff_init_none([[maybe_unused]] Entity* restrict entity) {}
+static inline void field_init_none([[maybe_unused]] Entity* restrict entity) {}
 
 /**
  * @brief Dispatch table: per-type entity initialisation handlers.
  * @details Indexed by @ref SectorType. Called once when the entity is created.
  */
-void (*init_entity[])(Entity* restrict)  = {
-    [ST_SLIDER]                 = ff_init_none,
-    [ST_ENCODER]                = ff_init_none,
-    [ST_ROTARY]                 = ff_init_none,  
-    [ST_SPRITE_INF_SLIDER]      = ff_init_none,  
-    [ST_SOCKET]                 = ff_init_socket,
-    [ST_CHECKBOX]               = ff_init_none,  
-    [ST_MOMENTARY]              = ff_init_none,  
-    [ST_SPRITE_CHECKBOX]        = ff_init_none,  
-    [ST_SPRITE_BUTTON]          = ff_init_none,  
-    [ST_CANVAS]                 = ff_init_none,  
-    [ST_TEXTBOX]                = ff_init_textbox,  
-    [ST_NODE]                   = ff_init_node,  
-    [ST_CRT]                    = ff_init_crt,  
+void (*init_entity[FIELD_SECTOR_MAX])(Entity* restrict)  = {
+    [ST_SLIDER]                 = field_init_none,
+    [ST_ENCODER]                = field_init_none,
+    [ST_ROTARY]                 = field_init_none,  
+    [ST_SPRITE_INF_SLIDER]      = field_init_none,  
+    [ST_SOCKET]                 = field_init_socket,
+    [ST_CHECKBOX]               = field_init_none,  
+    [ST_MOMENTARY]              = field_init_none,  
+    [ST_SPRITE_CHECKBOX]        = field_init_none,  
+    [ST_SPRITE_BUTTON]          = field_init_none,  
+    [ST_CANVAS]                 = field_init_none,  
+    [ST_TEXTBOX]                = field_init_textbox,  
+    [ST_NODE]                   = field_init_node,  
 };
 
 /** @brief No-op set handler for entity types without press behaviour. */
-static inline void ff_set_none([[maybe_unused]] Entity* restrict entity, [[maybe_unused]] int x, [[maybe_unused]] int y) {}
+static inline void field_set_none([[maybe_unused]] Entity* restrict entity, [[maybe_unused]] int x, [[maybe_unused]] int y) {}
 
 /**
  * @brief Dispatch table: per-type press (mouse-down) handlers.
  * @details Indexed by @ref SectorType.
  */
-void (*set_entity[])(Entity* restrict, int, int) = {
-    [ST_SLIDER]                 = ff_set_slider,   
-    [ST_ENCODER]                = ff_set_encoder,   
-    [ST_ROTARY]                 = ff_set_rotary,     
-    [ST_SPRITE_INF_SLIDER]      = ff_set_sprite_inf_slider, 
-    [ST_SOCKET]                 = ff_set_socket,            
-    [ST_CHECKBOX]               = ff_set_checkbox,          
-    [ST_MOMENTARY]              = ff_set_button,            
-    [ST_SPRITE_CHECKBOX]        = ff_set_checkbox,          
-    [ST_SPRITE_BUTTON]          = ff_set_button,            
-    [ST_CANVAS]                 = ff_set_none,              
-    [ST_TEXTBOX]                = ff_set_textbox,
-    [ST_NODE]                   = ff_set_node,       
-    [ST_CRT]                    = ff_set_crt        
+void (*set_entity[FIELD_SECTOR_MAX])(Entity* restrict, int, int) = {
+    [ST_SLIDER]                 = field_set_slider,   
+    [ST_ENCODER]                = field_set_encoder,   
+    [ST_ROTARY]                 = field_set_rotary,     
+    [ST_SPRITE_INF_SLIDER]      = field_set_sprite_inf_slider, 
+    [ST_SOCKET]                 = field_set_socket,            
+    [ST_CHECKBOX]               = field_set_checkbox,          
+    [ST_MOMENTARY]              = field_set_button,            
+    [ST_SPRITE_CHECKBOX]        = field_set_checkbox,          
+    [ST_SPRITE_BUTTON]          = field_set_button,            
+    [ST_CANVAS]                 = field_set_none,              
+    [ST_TEXTBOX]                = field_set_textbox,
+    [ST_NODE]                   = field_set_node,       
 };
 
 /**
  * @brief Dispatch table: per-type draw handlers.
- * @details Indexed by @ref SectorType. Called during ff_draw_scene() for dirty entities.
+ * @details Indexed by @ref SectorType. Called during field_draw_scene() for dirty entities.
  */
-void (*draw_entity[])(Entity* restrict) = {
-    [ST_SLIDER]                 = ff_draw_slider,        
-    [ST_ENCODER]                = ff_draw_encoder,        
-    [ST_ROTARY]                 = ff_draw_rotary, 
-    [ST_SPRITE_INF_SLIDER]      = ff_draw_rotary, 
-    [ST_SOCKET]                 = ff_draw_socket,        
-    [ST_CHECKBOX]               = ff_draw_checkbox,      
-    [ST_MOMENTARY]              = ff_draw_button,        
-    [ST_SPRITE_CHECKBOX]        = ff_draw_sprite_button, 
-    [ST_SPRITE_BUTTON]          = ff_draw_sprite_button, 
-    [ST_CANVAS]                 = ff_draw_canvas,        
-    [ST_TEXTBOX]                = ff_draw_textbox,
-    [ST_NODE]                   = ff_draw_node,
-    [ST_CRT]                    = ff_draw_crt
+
+/** @brief No-op draw handler for entity types without visual output (plugin slots). */
+static inline void field_draw_none([[maybe_unused]] Entity* restrict entity) {
+    entity->repaint = false;
+}
+
+void (*draw_entity[FIELD_SECTOR_MAX])(Entity* restrict) = {
+    [ST_SLIDER]                 = field_draw_slider,        
+    [ST_ENCODER]                = field_draw_encoder,        
+    [ST_ROTARY]                 = field_draw_rotary, 
+    [ST_SPRITE_INF_SLIDER]      = field_draw_rotary, 
+    [ST_SOCKET]                 = field_draw_socket,        
+    [ST_CHECKBOX]               = field_draw_checkbox,      
+    [ST_MOMENTARY]              = field_draw_button,        
+    [ST_SPRITE_CHECKBOX]        = field_draw_sprite_button, 
+    [ST_SPRITE_BUTTON]          = field_draw_sprite_button, 
+    [ST_CANVAS]                 = field_draw_canvas,        
+    [ST_TEXTBOX]                = field_draw_textbox,
+    [ST_NODE]                   = field_draw_node,
 };
 
 /** @brief No-op drag handler for entity types that don't support dragging. */
-static inline void ff_drag_none([[maybe_unused]] Entity* restrict entity, [[maybe_unused]] int x, [[maybe_unused]] int y) {}
+static inline void field_drag_none([[maybe_unused]] Entity* restrict entity, [[maybe_unused]] int x, [[maybe_unused]] int y) {}
 
 /**
  * @brief Dispatch table: per-type drag handlers.
- * @details Indexed by @ref SectorType. Called during ff_hit_test_drag().
+ * @details Indexed by @ref SectorType. Called during field_hit_test_drag().
  */
-void (*drag_entity[])(Entity* restrict, int, int) = {
-    [ST_SLIDER]                 = ff_set_slider,           
-    [ST_ENCODER]                = ff_set_encoder,           
-    [ST_ROTARY]                 = ff_set_rotary,    
-    [ST_SPRITE_INF_SLIDER]      = ff_set_sprite_inf_slider,
-    [ST_SOCKET]                 = ff_drag_socket,          
-    [ST_CHECKBOX]               = ff_drag_none,             
-    [ST_MOMENTARY]              = ff_drag_none,             
-    [ST_SPRITE_CHECKBOX]        = ff_drag_none,             
-    [ST_SPRITE_BUTTON]          = ff_drag_none,             
-    [ST_CANVAS]                 = ff_drag_none,             
-    [ST_TEXTBOX]                = ff_drag_none,  
-    [ST_NODE]                   = ff_drag_node,          
-    [ST_CRT]                    = ff_drag_none,  
+void (*drag_entity[FIELD_SECTOR_MAX])(Entity* restrict, int, int) = {
+    [ST_SLIDER]                 = field_set_slider,           
+    [ST_ENCODER]                = field_set_encoder,           
+    [ST_ROTARY]                 = field_set_rotary,    
+    [ST_SPRITE_INF_SLIDER]      = field_set_sprite_inf_slider,
+    [ST_SOCKET]                 = field_drag_socket,          
+    [ST_CHECKBOX]               = field_drag_none,             
+    [ST_MOMENTARY]              = field_drag_none,             
+    [ST_SPRITE_CHECKBOX]        = field_drag_none,             
+    [ST_SPRITE_BUTTON]          = field_drag_none,             
+    [ST_CANVAS]                 = field_drag_none,             
+    [ST_TEXTBOX]                = field_drag_none,  
+    [ST_NODE]                   = field_drag_node,          
 };
 
 /** @brief No-op scroll handler for entity types that don't support scroll. */
-static inline void ff_scroll_none([[maybe_unused]] Entity* restrict entity, [[maybe_unused]] int x, [[maybe_unused]] int y) {}
+static inline void field_scroll_none([[maybe_unused]] Entity* restrict entity, [[maybe_unused]] int x, [[maybe_unused]] int y) {}
 
 /**
  * @brief Dispatch table: per-type scroll (mouse wheel) handlers.
  * @details Indexed by @ref SectorType.
  */
-void (*scroll_entity[])(Entity* restrict, int, int) = {
-    [ST_SLIDER]                 = ff_scroll_slider,     
-    [ST_ENCODER]                = ff_scroll_encoder,     
-    [ST_ROTARY]                 = ff_scroll_slider,     
-    [ST_SPRITE_INF_SLIDER]      = ff_scroll_slider,     
-    [ST_SOCKET]                 = ff_scroll_none,          
-    [ST_CHECKBOX]               = ff_scroll_none,          
-    [ST_MOMENTARY]              = ff_scroll_none,          
-    [ST_SPRITE_CHECKBOX]        = ff_scroll_none,          
-    [ST_SPRITE_BUTTON]          = ff_scroll_none,          
-    [ST_CANVAS]                 = ff_scroll_none,          
-    [ST_TEXTBOX]                = ff_scroll_none,  
-    [ST_NODE]                   = ff_scroll_none,
-    [ST_CRT]                    = ff_scroll_none,
+void (*scroll_entity[FIELD_SECTOR_MAX])(Entity* restrict, int, int) = {
+    [ST_SLIDER]                 = field_scroll_slider,     
+    [ST_ENCODER]                = field_scroll_encoder,     
+    [ST_ROTARY]                 = field_scroll_slider,     
+    [ST_SPRITE_INF_SLIDER]      = field_scroll_slider,     
+    [ST_SOCKET]                 = field_scroll_none,          
+    [ST_CHECKBOX]               = field_scroll_none,          
+    [ST_MOMENTARY]              = field_scroll_none,          
+    [ST_SPRITE_CHECKBOX]        = field_scroll_none,          
+    [ST_SPRITE_BUTTON]          = field_scroll_none,          
+    [ST_CANVAS]                 = field_scroll_none,          
+    [ST_TEXTBOX]                = field_scroll_none,  
+    [ST_NODE]                   = field_scroll_none,
 };
 
 /** @brief No-op hover-enter handler for entity types without hover behaviour. */
-static inline void ff_enter_none([[maybe_unused]] Entity* restrict entity, [[maybe_unused]] int x, [[maybe_unused]] int y) {}
+static inline void field_enter_none([[maybe_unused]] Entity* restrict entity, [[maybe_unused]] int x, [[maybe_unused]] int y) {}
 
 /**
  * @brief Dispatch table: per-type hover-enter handlers.
  * @details Indexed by @ref SectorType. Called when the cursor enters an entity.
  */
-void (*enter_entity[])(Entity* restrict, int, int) = {
-    [ST_SLIDER]                 = ff_enter_none,         
-    [ST_ENCODER]                = ff_enter_none,         
-    [ST_ROTARY]                 = ff_enter_none,         
-    [ST_SPRITE_INF_SLIDER]      = ff_enter_none,         
-    [ST_SOCKET]                 = ff_enter_none,         
-    [ST_CHECKBOX]               = ff_enter_none,         
-    [ST_MOMENTARY]              = ff_enter_none,   
-    [ST_SPRITE_CHECKBOX]        = ff_enter_none,         
-    [ST_SPRITE_BUTTON]          = ff_enter_none,   
-    [ST_CANVAS]                 = ff_enter_none,         
-    [ST_TEXTBOX]                = ff_enter_none,  
-    [ST_NODE]                   = ff_enter_none,
-    [ST_CRT]                    = ff_enter_none,
+void (*enter_entity[FIELD_SECTOR_MAX])(Entity* restrict, int, int) = {
+    [ST_SLIDER]                 = field_enter_none,         
+    [ST_ENCODER]                = field_enter_none,         
+    [ST_ROTARY]                 = field_enter_none,         
+    [ST_SPRITE_INF_SLIDER]      = field_enter_none,         
+    [ST_SOCKET]                 = field_enter_none,         
+    [ST_CHECKBOX]               = field_enter_none,         
+    [ST_MOMENTARY]              = field_enter_none,   
+    [ST_SPRITE_CHECKBOX]        = field_enter_none,         
+    [ST_SPRITE_BUTTON]          = field_enter_none,   
+    [ST_CANVAS]                 = field_enter_none,         
+    [ST_TEXTBOX]                = field_enter_none,  
+    [ST_NODE]                   = field_enter_none,
 };
 
 /** @brief No-op hover-leave handler for entity types without hover behaviour. */
-static inline void ff_leave_none([[maybe_unused]] Entity* restrict entity, [[maybe_unused]] int x, [[maybe_unused]] int y) {}
+static inline void field_leave_none([[maybe_unused]] Entity* restrict entity, [[maybe_unused]] int x, [[maybe_unused]] int y) {}
 
 /**
  * @brief Dispatch table: per-type hover-leave handlers.
  * @details Indexed by @ref SectorType. Called when the cursor leaves an entity.
  */
-void (*leave_entity[])(Entity* restrict, int, int) = {
-    [ST_SLIDER]                 = ff_leave_none,         
-    [ST_ENCODER]                = ff_leave_none,         
-    [ST_ROTARY]                 = ff_leave_none,         
-    [ST_SPRITE_INF_SLIDER]      = ff_leave_none,         
-    [ST_SOCKET]                 = ff_leave_none,         
-    [ST_CHECKBOX]               = ff_leave_none,         
-    [ST_MOMENTARY]              = ff_leave_none,   
-    [ST_SPRITE_CHECKBOX]        = ff_leave_none,         
-    [ST_SPRITE_BUTTON]          = ff_leave_none,   
-    [ST_CANVAS]                 = ff_leave_none,         
-    [ST_TEXTBOX]                = ff_leave_none,  
-    [ST_NODE]                   = ff_leave_none,
-    [ST_CRT]                    = ff_leave_none  
+void (*leave_entity[FIELD_SECTOR_MAX])(Entity* restrict, int, int) = {
+    [ST_SLIDER]                 = field_leave_none,         
+    [ST_ENCODER]                = field_leave_none,         
+    [ST_ROTARY]                 = field_leave_none,         
+    [ST_SPRITE_INF_SLIDER]      = field_leave_none,         
+    [ST_SOCKET]                 = field_leave_none,         
+    [ST_CHECKBOX]               = field_leave_none,         
+    [ST_MOMENTARY]              = field_leave_none,   
+    [ST_SPRITE_CHECKBOX]        = field_leave_none,         
+    [ST_SPRITE_BUTTON]          = field_leave_none,   
+    [ST_CANVAS]                 = field_leave_none,         
+    [ST_TEXTBOX]                = field_leave_none,  
+    [ST_NODE]                   = field_leave_none,
 };
 
 /** @brief No-op release handler for entity types without release behaviour. */
-static inline void ff_release_none([[maybe_unused]] Entity* restrict entity, [[maybe_unused]] int x, [[maybe_unused]] int y) {}
+static inline void field_release_none([[maybe_unused]] Entity* restrict entity, [[maybe_unused]] int x, [[maybe_unused]] int y) {}
 
 /**
  * @brief Dispatch table: per-type release (mouse-up) handlers.
- * @details Indexed by @ref SectorType. Called during ff_hit_test_up().
+ * @details Indexed by @ref SectorType. Called during field_hit_test_up().
  */
-void (*release_entity[])(Entity* restrict, int, int) = {
-    [ST_SLIDER]                 = ff_release_none,
-    [ST_ENCODER]                = ff_release_none,
-    [ST_ROTARY]                 = ff_release_none,
-    [ST_SPRITE_INF_SLIDER]      = ff_release_none,
-    [ST_SOCKET]                 = ff_release_socket,
-    [ST_CHECKBOX]               = ff_release_none,
-    [ST_MOMENTARY]              = ff_release_button,
-    [ST_SPRITE_CHECKBOX]        = ff_release_none,
-    [ST_SPRITE_BUTTON]          = ff_release_button,
-    [ST_CANVAS]                 = ff_release_none,
-    [ST_TEXTBOX]                = ff_release_none,  
-    [ST_NODE]                   = ff_release_node,
-    [ST_CRT]                    = ff_release_node,
+void (*release_entity[FIELD_SECTOR_MAX])(Entity* restrict, int, int) = {
+    [ST_SLIDER]                 = field_release_none,
+    [ST_ENCODER]                = field_release_none,
+    [ST_ROTARY]                 = field_release_none,
+    [ST_SPRITE_INF_SLIDER]      = field_release_none,
+    [ST_SOCKET]                 = field_release_socket,
+    [ST_CHECKBOX]               = field_release_none,
+    [ST_MOMENTARY]              = field_release_button,
+    [ST_SPRITE_CHECKBOX]        = field_release_none,
+    [ST_SPRITE_BUTTON]          = field_release_button,
+    [ST_CANVAS]                 = field_release_none,
+    [ST_TEXTBOX]                = field_release_none,  
+    [ST_NODE]                   = field_release_node,
 }; 

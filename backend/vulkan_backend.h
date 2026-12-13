@@ -34,7 +34,7 @@
 #include <stdlib.h>
 #include <string.h>
 
-#include "field.h"
+#include "field/field.h"
 
 /* Maximum frames simultaneously submitted to the GPU. */
 #define VK_MAX_FRAMES_IN_FLIGHT 2
@@ -58,25 +58,25 @@
  * #embed gives char arrays; SPIR-V is 4-byte aligned so we cast to uint32_t*.
  * Note: #embed must be on its own line (C23 preprocessor directive). */
 static const char layer_vert_spv_data[] = {
-    #embed "../shaders/layer.vert.spv"
+    #embed "../../shaders/layer.vert.spv"
 };
 static const uint32_t* layer_vert_spv = (const uint32_t*)layer_vert_spv_data;
 static const size_t  layer_vert_spv_len = sizeof(layer_vert_spv_data);
 
 static const char layer_frag_spv_data[] = {
-    #embed "../shaders/layer.frag.spv"
+    #embed "../../shaders/layer.frag.spv"
 };
 static const uint32_t* layer_frag_spv = (const uint32_t*)layer_frag_spv_data;
 static const size_t  layer_frag_spv_len = sizeof(layer_frag_spv_data);
 
 static const char line_vert_spv_data[] = {
-    #embed "../shaders/line.vert.spv"
+    #embed "../../shaders/line.vert.spv"
 };
 static const uint32_t* line_vert_spv = (const uint32_t*)line_vert_spv_data;
 static const size_t  line_vert_spv_len = sizeof(line_vert_spv_data);
 
 static const char line_frag_spv_data[] = {
-    #embed "../shaders/line.frag.spv"
+    #embed "../../shaders/line.frag.spv"
 };
 static const uint32_t* line_frag_spv = (const uint32_t*)line_frag_spv_data;
 static const size_t  line_frag_spv_len = sizeof(line_frag_spv_data);
@@ -1407,7 +1407,7 @@ static void vk_update_layer_texture(VkCommandBuffer cmd, RendererContext* ctx,
 
 /* Recreate all extent-dependent GPU objects for a new window size.
  * Called from the draw thread (the only thread that touches the renderer)
- * after ff_resize_field() has resized the CPU-side layers. The caller
+ * after field_resize_field() has resized the CPU-side layers. The caller
  * re-uploads the layer pixels afterwards via renderer_upload_layer() — fresh
  * layer textures start in UNDEFINED layout, which the full upload transitions
  * from; the per-frame dirty-rect path then works as usual. The render pass,
@@ -1585,7 +1585,7 @@ static void renderer_draw_line_fade(RendererContext* restrict ctx,
 
     /* Stack-allocated expansion buffer: 2 verts/point * 3 floats/vert */
     float expanded[VK_LINE_MAX_POINTS * 2 * 3];
-    ff_expand_polyline_aa(expanded, data, count,
+    field_expand_polyline_aa(expanded, data, count,
                           (float)ctx->swapchain_extent.width,
                           (float)ctx->swapchain_extent.height,
                           HALF_WIDTH_PX);
@@ -1618,10 +1618,10 @@ static void renderer_draw_line_fade(RendererContext* restrict ctx,
      * ramp. The vertex shader computes alpha = fade_alpha0 + (gl_VertexIndex/2)
      * * fade_step, so a single draw can span the whole opacity ramp. */
     VkLinePushConstants pc = {
-        .r = (float)ff_extract_byte(color, 3) / 255.0f,
-        .g = (float)ff_extract_byte(color, 2) / 255.0f,
-        .b = (float)ff_extract_byte(color, 1) / 255.0f,
-        .a = (float)ff_extract_byte(color, 0) / 255.0f,
+        .r = (float)field_extract_byte(color, 3) / 255.0f,
+        .g = (float)field_extract_byte(color, 2) / 255.0f,
+        .b = (float)field_extract_byte(color, 1) / 255.0f,
+        .a = (float)field_extract_byte(color, 0) / 255.0f,
         .fade_alpha0 = alpha0,
         .fade_step   = (alpha1 - alpha0) / (float)(count - 1),
         .aa_width    = 1.0f / HALF_WIDTH_PX,  /* ~1px AA transition */
@@ -1645,7 +1645,7 @@ static void renderer_draw_line(RendererContext* restrict ctx,
                                int32_t scissor_l, int32_t scissor_t,
                                uint32_t scissor_w, uint32_t scissor_h)
 {
-    const float a = (float)ff_extract_byte(color, 0) / 255.0f;
+    const float a = (float)field_extract_byte(color, 0) / 255.0f;
     renderer_draw_line_fade(ctx, data, count, color, a, a,
                             scissor_l, scissor_t, scissor_w, scissor_h);
 }

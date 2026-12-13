@@ -1,25 +1,30 @@
 #pragma once
 
 /******************************************************************************************************************************
- * Field GLFW frontend — window management, event handling, and the main
- * render loop. The actual GPU rendering is delegated to a backend selected
- * at build time:
+ * field/backend/field_glfw.h — optional GLFW host + GPU backend for the field
+ * library: window management, event forwarding, and the main render loop.
+ * The actual GPU rendering is delegated to a backend selected at build time:
  *
- *   LOOM_RENDERER=vulkan  (default) — field/vulkan_backend.h
- *   LOOM_RENDERER=opengl             — field/opengl_backend.h
+ *   LOOM_RENDERER=vulkan  (default) — field/backend/vulkan_backend.h
+ *   LOOM_RENDERER=opengl             — field/backend/opengl_backend.h
  *
  * Both backends implement the same renderer interface (see the comment in
- * each backend header), so this file is backend-agnostic.
+ * each backend header), so this file is backend-agnostic. This file is NOT
+ * part of the field core — field/field.h never includes it; it is an optional
+ * backend package (like field/plugins/) showing how to attach field to a
+ * GLFW + GPU window: input events are forwarded to the field input API, and
+ * the field's layers are uploaded as textures and composited over the window
+ * each frame.
  ******************************************************************************************************************************/
 
 /* Select and include the rendering backend.
  * The backend header pulls in its own dependencies (Vulkan or OpenGL
  * function loaders) and defines RendererContext + renderer_* functions. */
 #if defined(LOOM_RENDERER_OPENGL)
-    #include "opengl_backend.h"
+    #include "field/backend/opengl_backend.h"
     #define RENDERER_NAME "OpenGL 3.3 Core"
 #elif defined(LOOM_RENDERER_VULKAN)
-    #include "vulkan_backend.h"
+    #include "field/backend/vulkan_backend.h"
     #define RENDERER_NAME "Vulkan"
 #else
     #error "No renderer selected. Define LOOM_RENDERER_OPENGL or LOOM_RENDERER_VULKAN."
@@ -35,7 +40,7 @@
 #define _MULTI_THREADED
 #include <pthread.h>
 
-#include "field.h"
+#include "field/field.h"
 #define FIELD_TRANSPARENCY 1
 
 /* Renderer layer indices (compositing order, back to front).
@@ -55,7 +60,7 @@ enum {
  * proportional to what actually changed instead of the full layer size.
  * Note the renderer and field layer indices differ (R_LAYER_FG=2 vs FG=3),
  * so both indices are passed explicitly. */
-static void ff_upload_dirty_layer(RendererContext* restrict ctx, const Field* restrict field, int r_layer, int f_layer) {
+static void field_upload_dirty_layer(RendererContext* restrict ctx, const Field* restrict field, int r_layer, int f_layer) {
     Frame* frame = field->layer[f_layer];
     if (!frame->is_dirty) return;
     renderer_update_layer_rect(ctx, r_layer, frame->data, frame->width, frame->height,
@@ -120,20 +125,13 @@ void scroll_callback(GLFWwindow* window, double xoffset, double yoffset)
 
     /* Input callbacks run on the event thread and read/mutate field state
      * (stencil hit tests, entity values). They take _screen_lock so they
-     * serialize with the draw thread's ff_resize_field, which frees and
+     * serialize with the draw thread's field_resize_field, which frees and
      * reallocates the layer buffers those hit tests read — without this, a
      * scroll event racing a resize reads a freed stencil buffer. */
     pthread_mutex_lock(&_screen_lock);
     double x, y;
     glfwGetCursorPos(window, &x, &y);
-    ff_hit_test(context, (int)x, (int)y);
-    if(context->current[IP_ENTITY] != 0)
-    {
-        auto cn = context->current[IP_NODE];
-        auto ce = context->current[IP_ENTITY];
-        scroll_entity[context->node[cn].at[ce].type](&context->node[cn].at[ce], (int)xoffset, (int)yoffset);
-    }
-    context->current[IP_ENTITY] = 0;
+    field_scroll(context, (int)x, (int)y, (int)xoffset, (int)yoffset);
     pthread_mutex_unlock(&_screen_lock);
 }
 
@@ -141,12 +139,12 @@ static void cursor_position_callback(GLFWwindow* window, double x, double y)
 {
     Field* context = (Field*)glfwGetWindowUserPointer(window);
 
-    /* See scroll_callback: serialize with ff_resize_field on the draw thread. */
+    /* See scroll_callback: serialize with field_resize_field on the draw thread. */
     pthread_mutex_lock(&_screen_lock);
     if(context->drag)
-        ff_hit_test_drag(context, (int)x, (int)y);
+        field_hit_test_drag(context, (int)x, (int)y);
     else
-        ff_hit_test(context, (int)x, (int)y);
+        field_hit_test(context, (int)x, (int)y);
     pthread_mutex_unlock(&_screen_lock);
 }
 
@@ -154,7 +152,7 @@ void mouse_button_callback(GLFWwindow* window, int button, int action, int/* mod
 {
     Field* context = (Field*)glfwGetWindowUserPointer(window);
 
-    /* See scroll_callback: serialize with ff_resize_field on the draw thread. */
+    /* See scroll_callback: serialize with field_resize_field on the draw thread. */
     pthread_mutex_lock(&_screen_lock);
     switch(button)
     {
@@ -164,7 +162,7 @@ void mouse_button_callback(GLFWwindow* window, int button, int action, int/* mod
                 double x, y;
                 glfwGetCursorPos(window, &x, &y);
 
-                ff_hit_test_down(context, (int)x, (int)y, LMB);
+                field_hit_test_down(context, (int)x, (int)y, LMB);
                 auto cn = context->current[IP_NODE];
                 auto ce = context->current[IP_ENTITY];
                 if(context->node[cn].at[ce].flags & MOVEABLE)
@@ -175,7 +173,7 @@ void mouse_button_callback(GLFWwindow* window, int button, int action, int/* mod
                 double x, y;
 
                 glfwGetCursorPos(window, &x, &y);
-                ff_hit_test_up(context, (int)x, (int)y, LMB);
+                field_hit_test_up(context, (int)x, (int)y, LMB);
                 context->move = false;
 
                 glfwSetInputMode(window, GLFW_CURSOR, GLFW_CURSOR_NORMAL);
@@ -188,7 +186,7 @@ void mouse_button_callback(GLFWwindow* window, int button, int action, int/* mod
             if(action == GLFW_PRESS) {
                 double x, y;
                 glfwGetCursorPos(window, &x, &y);
-                ff_hit_test_down(context, (int)x, (int)y, RMB);
+                field_hit_test_down(context, (int)x, (int)y, RMB);
             }
             else if(action == GLFW_RELEASE)
                 printf("RMB Released\n");
@@ -287,7 +285,7 @@ void* draw_field(void* arg)
         exit(EXIT_FAILURE);
     }
     /* Minimum size only — the window is freely resizable; anchored nodes
-     * follow the window borders (see ff_resize_field). */
+     * follow the window borders (see field_resize_field). */
     glfwSetWindowSizeLimits(window, 320, 240, GLFW_DONT_CARE, GLFW_DONT_CARE);
     glfwSetWindowSize(window, context->layer[FG]->width, context->layer[FG]->height);
 
@@ -340,7 +338,7 @@ void* draw_field(void* arg)
          * running SEC seconds the window is resized via glfwSetWindowSize,
          * called on GLFW's main thread (this draw thread). The resulting
          * ConfigureNotify drives the same framebuffer_size_callback ->
-         * ff_resize_field path as a WM resize. Used to reproduce resize
+         * field_resize_field path as a WM resize. Used to reproduce resize
          * behaviour without a window manager.
          * LOOM_TEST_BURST="WxH@SEC:COUNT" additionally fires one resize per
          * loop iteration for COUNT iterations, alternating WxH with the
@@ -389,27 +387,20 @@ void* draw_field(void* arg)
             }
         }
 
-        /* When the Oscillograph has valid streaming data, wake at its configured
-         * frame rate instead of blocking indefinitely. */
-        Oscillograph* osc = nullptr;
-        if (context->stream[0]) {
-            osc = (Oscillograph*)context->stream[0]->extension;
-        }
-        bool stream_active = osc && osc->x && *osc->x && osc->y && *osc->y;
-
         pthread_mutex_lock(&_screen_lock);
-        /* Skip the wait when a repaint is already pending. ffCreateField and
-         * ffPlaceNode set repaint=true at startup, so the first frame renders
+        /* Skip the wait when a repaint is already pending. fieldCreateField and
+         * fieldPlaceNode set repaint=true at startup, so the first frame renders
          * immediately without needing an external wake-up (GLFW event, timer,
-         * etc.). After ff_draw_scene clears repaint, subsequent iterations
-         * block until signaled. Checked under _screen_lock so it's race-free
-         * with event callbacks that set repaint=true. */
+         * etc.). After field_draw_scene clears repaint, subsequent iterations
+         * block until signaled — or until min_frame_ms elapses when a plugin
+         * (e.g. the oscillograph) requested a streaming wake rate. Checked
+         * under _screen_lock so it's race-free with event callbacks that
+         * set repaint=true. */
         if (!context->repaint) {
-            if (stream_active) {
-                uint32_t fps = osc->fps > 0 ? osc->fps : 60;
+            if (context->min_frame_ms) {
                 struct timespec ts;
                 clock_gettime(CLOCK_REALTIME, &ts);
-                ts.tv_nsec += 1000000000L / fps;
+                ts.tv_nsec += (long)context->min_frame_ms * 1000000L;
                 if (ts.tv_nsec >= 1000000000) { ts.tv_sec++; ts.tv_nsec -= 1000000000; }
                 pthread_cond_timedwait(&_repaint_condition, &_screen_lock, &ts);
             } else {
@@ -432,7 +423,7 @@ void* draw_field(void* arg)
             rw = atomic_load(&_pending_width);
             rh = atomic_load(&_pending_height);
             atomic_store(&_pending_width, 0);
-            /* Apply the field resize under _screen_lock: ff_resize_field frees
+            /* Apply the field resize under _screen_lock: field_resize_field frees
              * and reallocates the layer buffers and rewrites entity bounds and
              * stencils, all of which the event thread's input callbacks read
              * (stencil hit tests). Without this serialization a cursor/scroll/
@@ -440,7 +431,7 @@ void* draw_field(void* arg)
              * (use-after-free). The GPU-side resize and re-upload stay outside
              * the lock — the event thread never touches renderer objects. */
             printf("[resize] applying %ux%u\n", rw, rh); /* DIAGNOSTIC */
-            ff_resize_field(context, rw, rh);
+            field_resize_field(context, rw, rh);
         }
         pthread_mutex_unlock(&_screen_lock);
 
@@ -464,36 +455,19 @@ void* draw_field(void* arg)
             if(atomic_load(&force_repaint)) context->repaint = true;
         #endif
 
-        bool stream_updated = false;
-
         if(atomic_load_explicit(&trigger_stream_update, memory_order_acquire)) {
             atomic_store_explicit(&trigger_stream_update, false, memory_order_release);
             context->repaint = true;
-            stream_updated = true;
         }
+
+        /* Run plugin frame hooks (once per frame) — they may set repaint. */
+        field_new_frame(context);
 
         bool scene_dirty = false;
         if(context->repaint)
         {
-            stream_updated = true;
-            ff_draw_scene(context);
+            field_draw_scene(context);
             scene_dirty = true;
-        }
-
-        /* Feed the oscillograph's ring buffer with the latest XY sample */
-        if (stream_updated && context->stream[0]) {
-            auto ext = (Oscillograph*)context->stream[0]->extension;
-            if (ext->x && *ext->x && ext->y && *ext->y) {
-                float scale = (float)context->stream[0]->width / (float)context->width;
-                float cx = (float)(context->stream[0]->bounds.l + context->stream[0]->width / 2) / (float)context->width;
-                float cy = 1.0f - (float)(context->stream[0]->bounds.t + context->stream[0]->height / 2) / (float)context->height;
-
-                auto buf = (float*)ext->data;
-                buf[ext->w_head++] = **ext->x * scale + cx;
-                buf[ext->w_head++] = **ext->y * scale + cy;
-                if (ext->w_head >= ext->size * 2) ext->w_head = 0;
-                if (ext->r_head < ext->size) ++ext->r_head;
-            }
         }
 
         bool draw_connecting = context->connecting && context->pressed &&
@@ -509,7 +483,7 @@ void* draw_field(void* arg)
             }
         }
 
-        bool need_frame = scene_dirty || stream_updated || draw_connecting || draw_cords;
+        bool need_frame = scene_dirty || draw_connecting || draw_cords;
         if (!need_frame) continue;
 
         uint32_t image_index;
@@ -522,20 +496,20 @@ void* draw_field(void* arg)
          * Vulkan: must be outside the render pass (transfer commands illegal inside).
          * OpenGL: just glTexSubImage2D, order doesn't matter but we keep it consistent. */
         if (scene_dirty) {
-            ff_upload_dirty_layer(&g_renderer, context, R_LAYER_BG, BG);
-            ff_upload_dirty_layer(&g_renderer, context, R_LAYER_NG, NG);
-            ff_upload_dirty_layer(&g_renderer, context, R_LAYER_FG, FG);
-            ff_upload_dirty_layer(&g_renderer, context, R_LAYER_TL, TL);
+            field_upload_dirty_layer(&g_renderer, context, R_LAYER_BG, BG);
+            field_upload_dirty_layer(&g_renderer, context, R_LAYER_NG, NG);
+            field_upload_dirty_layer(&g_renderer, context, R_LAYER_FG, FG);
+            field_upload_dirty_layer(&g_renderer, context, R_LAYER_TL, TL);
 
             if (context->staging) {
-                ff_upload_dirty_layer(&g_renderer, context, R_LAYER_ST, ST);
+                field_upload_dirty_layer(&g_renderer, context, R_LAYER_ST, ST);
             }
 
             #ifdef DEBUG_OVERLAY
                 if(atomic_load_explicit(&force_repaint, memory_order_acquire)) {
                     atomic_store_explicit(&force_repaint, false, memory_order_release);
                 }
-                ff_upload_dirty_layer(&g_renderer, context, R_LAYER_DO, DO);
+                field_upload_dirty_layer(&g_renderer, context, R_LAYER_DO, DO);
             #endif
         }
 
@@ -556,71 +530,6 @@ void* draw_field(void* arg)
         #ifdef DEBUG_OVERLAY
             renderer_draw_layer(&g_renderer, R_LAYER_DO);
         #endif
-
-        /* Draw oscillograph stream line (scissored to widget bounds), CRT-style:
-         * the head (newest point) is fully opaque and opacity fades linearly to
-         * zero at the tail (oldest point) — phosphor decay behind the beam. The
-         * fade is ONE continuous ramp alpha(g) = g/(N-1) over the chronological
-         * point index g (N = r_head valid points), so it stays seamless across
-         * the ring wrap where the trace is drawn as two segments. Gating on the
-         * valid-point count avoids blanking the trace for two frames after every
-         * ring wrap (the write cursor resets to 0) — that was the periodic blink.
-         * And once the ring has wrapped, chronological order starts at the write
-         * cursor, not at index 0; the wrap seam between the two segments is
-         * drawn explicitly so no sector of the trace is ever missing. Both
-         * backends skip draws with count < 2. */
-        if (context->stream[0] && ((Oscillograph*)context->stream[0]->extension)->r_head >= 2) {
-            auto s = context->stream[0];
-            auto ext = (Oscillograph*)s->extension;
-            auto buf = (const float*)ext->data;
-            const float inv = 1.0f / ((float)ext->r_head - 1.0f);
-            if (ext->r_head < ext->size) {
-                /* Still filling — points are contiguous from the start. */
-                renderer_draw_line_fade(&g_renderer, buf, ext->r_head,
-                                        0x40A090FF, 0.0f, 1.0f,
-                                        (int32_t)s->bounds.l, (int32_t)s->bounds.t,
-                                        s->width, s->height);
-            } else {
-                /* Ring full — oldest point sits at the write cursor. Segment A
-                 * covers chronological indices [0, countA), segment B [countA, N),
-                 * and countA + countB == size == r_head, so the two per-segment
-                 * ramps join exactly into the global 0.0 → 1.0 fade. */
-                const uint32_t count_a = (ext->size * 2 - ext->w_head) / 2;
-                const uint32_t count_b = ext->w_head / 2;
-                renderer_draw_line_fade(&g_renderer, buf + ext->w_head,
-                                        count_a,
-                                        0x40A090FF,
-                                        0.0f,
-                                        (float)(count_a - 1) * inv,
-                                        (int32_t)s->bounds.l, (int32_t)s->bounds.t,
-                                        s->width, s->height);
-                renderer_draw_line_fade(&g_renderer, buf, count_b,
-                                        0x40A090FF,
-                                        (float)count_a * inv,
-                                        1.0f,
-                                        (int32_t)s->bounds.l, (int32_t)s->bounds.t,
-                                        s->width, s->height);
-                /* The ring wraps between segment A and segment B, so the sector
-                 * connecting them (P[size-1] → P[0]) lies in no contiguous run —
-                 * without it the trace has a one-sector gap that rotates with the
-                 * write cursor. It also carries the head/tail point when the other
-                 * segment is too short to draw on its own (count < 2). Skipped
-                 * when w_head == 0: then segment A is the whole trace and this
-                 * sector would wrongly close the loop newest → oldest. */
-                if (count_b >= 1) {
-                    const float seam[4] = {
-                        buf[ext->size * 2 - 2], buf[ext->size * 2 - 1],
-                        buf[0], buf[1],
-                    };
-                    renderer_draw_line_fade(&g_renderer, seam, 2,
-                                            0x40A090FF,
-                                            (float)(count_a - 1) * inv,
-                                            (float)count_a * inv,
-                                            (int32_t)s->bounds.l, (int32_t)s->bounds.t,
-                                            s->width, s->height);
-                }
-            }
-        }
 
         /* Draw pending connection cord */
         if (draw_connecting) {
@@ -658,7 +567,7 @@ void* draw_field(void* arg)
     _handle_events  = false;
     glfwPostEmptyEvent();
 
-    ffDestroyField(context);
+    fieldDestroyField(context);
     glfwSetWindowShouldClose(window, GLFW_TRUE);
     glfwDestroyWindow(window);
 

@@ -9,7 +9,7 @@
  *          (top to bottom). MSB = leftmost pixel, LSB = rightmost pixel.
  *          Glyphs 0-95 map to ASCII 32-127. Glyphs 96+ are special symbols
  *          (squares, ramps, progress bars, etc.).
- *          Used by ff_draw_glyph() and ffDrawTextLabel().
+ *          Used by field_draw_glyph() and fieldDrawTextLabel().
  */
 
 const uint8_t gtFont[] = {

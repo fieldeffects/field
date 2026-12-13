@@ -145,7 +145,7 @@ typedef struct
 /**
  * @brief A 2-D pixel buffer of 32-bit RGBA values.
  * @details Pixels are stored row-major: @c data[x + y * width].
- *          Use ff_frame_init() / ff_frame_flush() for allocation.
+ *          Use field_frame_init() / field_frame_flush() for allocation.
  */
 typedef struct
 {
@@ -179,7 +179,7 @@ typedef struct
  *  @param byte   Byte index (0 = LSB, 3 = MSB).
  *  @return The extracted 8-bit value.
  */
-[[nodiscard]] uint8_t     ff_extract_byte(uint32_t, uint_fast8_t) [[reproducible]];
+[[nodiscard]] uint8_t     field_extract_byte(uint32_t, uint_fast8_t) [[reproducible]];
 
 /** @brief Convert normalised UV coordinates to screen pixel coordinates.
  *  @param x  Normalised X (0.0–1.0).
@@ -188,7 +188,7 @@ typedef struct
  *  @param h  Target height in pixels.
  *  @return Screen-space pixel coordinates.
  */
-[[nodiscard]] point32u    ff_uv_to_screen(float, float, uint32_t, uint32_t) [[reproducible]];
+[[nodiscard]] point32u    field_uv_to_screen(float, float, uint32_t, uint32_t) [[reproducible]];
 
 /** @brief Convert screen pixel coordinates to normalised UV coordinates.
  *  @param x  Screen X pixel.
@@ -197,7 +197,7 @@ typedef struct
  *  @param h  Source height in pixels.
  *  @return Normalised UV coordinates (Y flipped: 0 at bottom).
  */
-[[nodiscard]] point       ff_screen_to_uv(uint32_t, uint32_t, uint32_t, uint32_t) [[reproducible]];
+[[nodiscard]] point       field_screen_to_uv(uint32_t, uint32_t, uint32_t, uint32_t) [[reproducible]];
 
 /** @brief Convert HSVA (0–255 each) to a packed 32-bit RGBA value.
  *  @param h  Hue (0–255).
@@ -206,14 +206,14 @@ typedef struct
  *  @param a  Alpha (0–255).
  *  @return Packed 0xRRGGBBAA colour.
  */
-[[nodiscard]] static uint32_t ff_hsva_to_rgba(uint8_t, uint8_t, uint8_t, uint8_t) [[reproducible]];
+[[nodiscard]] static uint32_t field_hsva_to_rgba(uint8_t, uint8_t, uint8_t, uint8_t) [[reproducible]];
 
 /** @brief Generate a deterministic colour from an index (golden-ratio hue spread).
  *  @param index  Unique index (e.g. entity index).
  *  @param alpha  Alpha value (0–255).
  *  @return Packed 0xRRGGBBAA colour.
  */
-[[nodiscard]] uint32_t    ff_index_to_hsv(uint32_t, uint8_t);
+[[nodiscard]] uint32_t    field_index_to_hsv(uint32_t, uint8_t);
 
 /** @brief Set a single pixel in a frame (bounds-checked).
  *  @param frame  Target frame.
@@ -221,7 +221,7 @@ typedef struct
  *  @param y      Pixel Y.
  *  @param value  32-bit RGBA value.
  */
-static void     ff_frame_set(Frame* restrict, uint32_t, uint32_t, uint32_t);
+static void     field_frame_set(Frame* restrict, uint32_t, uint32_t, uint32_t);
 
 /** @brief Get a single pixel from a frame (bounds-checked, returns pixel 0 on OOB).
  *  @param frame  Source frame.
@@ -229,35 +229,35 @@ static void     ff_frame_set(Frame* restrict, uint32_t, uint32_t, uint32_t);
  *  @param y      Pixel Y.
  *  @return 32-bit RGBA value.
  */
-[[nodiscard]] static uint32_t ff_frame_get(const Frame* restrict, uint32_t, uint32_t);
+[[nodiscard]] static uint32_t field_frame_get(const Frame* restrict, uint32_t, uint32_t);
 
 /** @brief Clear the entire frame to zero (transparent black).
  *  @param frame  Target frame.
  */
-static void     ff_frame_clr(Frame* restrict);
+static void     field_frame_clr(Frame* restrict);
 
 /** @brief Fill the entire frame with a single colour.
  *  @param frame  Target frame.
  *  @param value  32-bit RGBA fill value.
  */
-static void     ff_frame_fill(Frame* restrict, uint32_t);
+static void     field_frame_fill(Frame* restrict, uint32_t);
 
 /** @brief Allocate a frame buffer of the given dimensions (exact capacity).
  *  @param frame  Frame to initialise.
  *  @param x      Width in pixels.
  *  @param y      Height in pixels.
  */
-static void     ff_frame_init(Frame* restrict, uint32_t, uint32_t);
+static void     field_frame_init(Frame* restrict, uint32_t, uint32_t);
 
 /** @brief Allocate a frame buffer of the given dimensions with explicit capacity.
  *  @details Window/node resize heaps pass 2x the window size here: resizes
- *           within the headroom never reallocate (see ff_frame_resize).
+ *           within the headroom never reallocate (see field_frame_resize).
  *  @param frame     Frame to initialise.
  *  @param x         Width in pixels.
  *  @param y         Height in pixels.
  *  @param capacity  Allocated pixel count (must be >= x × y).
  */
-static void     ff_frame_init_cap(Frame* restrict, uint32_t, uint32_t, size_t);
+static void     field_frame_init_cap(Frame* restrict, uint32_t, uint32_t, size_t);
 
 /** @brief Resize a frame buffer, preserving the overlapping region.
  *  @details Heap policy: the pixel array is allocated at the owning field's
@@ -277,25 +277,25 @@ static void     ff_frame_init_cap(Frame* restrict, uint32_t, uint32_t, size_t);
  *  @param grow_num  Grow-step numerator (must be >= 1).
  *  @param grow_den  Grow-step denominator (must be >= 1).
  */
-static void     ff_frame_resize(Frame* restrict, uint32_t, uint32_t, uint32_t, uint32_t);
+static void     field_frame_resize(Frame* restrict, uint32_t, uint32_t, uint32_t, uint32_t);
 
 /** @brief Free a frame's pixel buffer.
  *  @param frame  Frame to release.
  */
-static void     ff_frame_flush(Frame* restrict);
+static void     field_frame_flush(Frame* restrict);
 
 /** @brief Copy all pixels from source to target (dimensions must match).
  *  @param target  Destination frame.
  *  @param source  Source frame (read-only).
  */
-static void     ff_frame_copy(Frame* restrict target, const Frame* restrict source);
+static void     field_frame_copy(Frame* restrict target, const Frame* restrict source);
 
-/** @brief Copy source to target, recoloring each non-zero pixel via ff_index_to_hsv.
+/** @brief Copy source to target, recoloring each non-zero pixel via field_index_to_hsv.
  *  @param target  Destination frame.
  *  @param source  Source frame (read-only, used as stencil index).
  *  @param alpha   Alpha value for the recolored output.
  */
-static void     ff_frame_copy_with_alpha(Frame* restrict target, const Frame* restrict source, uint8_t);
+static void     field_frame_copy_with_alpha(Frame* restrict target, const Frame* restrict source, uint8_t);
 
 /** @brief Copy source to target at a pixel offset, skipping zero (transparent) pixels.
  *  @param target  Destination frame.
@@ -303,7 +303,7 @@ static void     ff_frame_copy_with_alpha(Frame* restrict target, const Frame* re
  *  @param xo      X offset in target.
  *  @param yo      Y offset in target.
  */
-static void     ff_frame_copy_at(Frame* restrict target, const Frame* restrict source, uint32_t, uint32_t);
+static void     field_frame_copy_at(Frame* restrict target, const Frame* restrict source, uint32_t, uint32_t);
 
 /** @brief Union a modified region into a frame's dirty rectangle (clamped to bounds).
  *  @param frame  Target frame.
@@ -312,12 +312,12 @@ static void     ff_frame_copy_at(Frame* restrict target, const Frame* restrict s
  *  @param r      Right edge (inclusive).
  *  @param b      Bottom edge (inclusive).
  */
-static void     ff_frame_mark(Frame* restrict, int32_t, int32_t, int32_t, int32_t);
+static void     field_frame_mark(Frame* restrict, int32_t, int32_t, int32_t, int32_t);
 
 /** @brief Reset a frame's dirty rectangle (call after the region was uploaded).
  *  @param frame  Target frame.
  */
-static void     ff_frame_dirty_reset(Frame* restrict);
+static void     field_frame_dirty_reset(Frame* restrict);
 
 /** @brief Allocate a sprite with @c nframes frames of size @c w × @c h.
  *  @param sprite   Sprite to initialise.
@@ -325,12 +325,12 @@ static void     ff_frame_dirty_reset(Frame* restrict);
  *  @param h        Frame height in pixels.
  *  @param nframes  Number of frames.
  */
-static void ff_sprite_init(Sprite* restrict, uint32_t, uint32_t, uint32_t);
+static void field_sprite_init(Sprite* restrict, uint32_t, uint32_t, uint32_t);
 
 /** @brief Free all frames and the sprite's frame array.
  *  @param sprite  Sprite to release.
  */
-static void ff_sprite_flush(Sprite* restrict);
+static void field_sprite_flush(Sprite* restrict);
 
 /** @brief Load a horizontal stripe image into sprite frames.
  *  @details The source frame must be @c w × (h * nframes) pixels;
@@ -338,7 +338,7 @@ static void ff_sprite_flush(Sprite* restrict);
  *  @param sprite  Target sprite.
  *  @param frame   Source stripe image (read-only).
  */
-static void ff_sprite_load_stripe(Sprite* restrict, const Frame* restrict);
+static void field_sprite_load_stripe(Sprite* restrict, const Frame* restrict);
 
 /** @brief Draw a single glyph from a bitmap font.
  *  @param frame  Target frame.
@@ -349,8 +349,8 @@ static void ff_sprite_load_stripe(Sprite* restrict, const Frame* restrict);
  *  @param t      Top pixel position.
  *  @param colour 32-bit RGBA colour.
  */
-static void ff_draw_glyph_core(Frame* restrict, const uint8_t* restrict, uint32_t, uint32_t, uint32_t, uint32_t, const uint32_t);
-static void ff_draw_glyph(Frame* restrict, const uint8_t* restrict, uint32_t, uint32_t, uint32_t, uint32_t, const uint32_t);
+static void field_draw_glyph_core(Frame* restrict, const uint8_t* restrict, uint32_t, uint32_t, uint32_t, uint32_t, const uint32_t);
+static void field_draw_glyph(Frame* restrict, const uint8_t* restrict, uint32_t, uint32_t, uint32_t, uint32_t, const uint32_t);
 
 /** @brief Draw a text string using the embedded bitmap font.
  *  @param frame  Target frame.
@@ -363,7 +363,7 @@ static void ff_draw_glyph(Frame* restrict, const uint8_t* restrict, uint32_t, ui
  *  @param _h     Unused (reserved).
  *  @param colour 32-bit RGBA colour.
  */
-static void ffDrawTextLabel(Frame* restrict, const uint8_t* restrict, uint32_t, const char* restrict, uint32_t, uint32_t, uint32_t, uint32_t, const uint32_t);
+static void fieldDrawTextLabel(Frame* restrict, const uint8_t* restrict, uint32_t, const char* restrict, uint32_t, uint32_t, uint32_t, uint32_t, const uint32_t);
 
 /** @brief Draw a rectangle outline (1-pixel border).
  *  @param frame  Target frame.
@@ -373,7 +373,7 @@ static void ffDrawTextLabel(Frame* restrict, const uint8_t* restrict, uint32_t, 
  *  @param b      Bottom edge.
  *  @param colour 32-bit RGBA colour.
  */
-static void ff_draw_rect_o(Frame* restrict, uint32_t, uint32_t, uint32_t, uint32_t, const uint32_t);
+static void field_draw_rect_o(Frame* restrict, uint32_t, uint32_t, uint32_t, uint32_t, const uint32_t);
 
 /** @brief Draw a filled rectangle.
  *  @param frame  Target frame.
@@ -383,7 +383,7 @@ static void ff_draw_rect_o(Frame* restrict, uint32_t, uint32_t, uint32_t, uint32
  *  @param b      Bottom edge.
  *  @param colour 32-bit RGBA colour.
  */
-static void ff_draw_rect_f(Frame* restrict, uint32_t, uint32_t, uint32_t, uint32_t, const uint32_t);
+static void field_draw_rect_f(Frame* restrict, uint32_t, uint32_t, uint32_t, uint32_t, const uint32_t);
 
 /** @brief Draw a vertical line.
  *  @param frame  Target frame.
@@ -392,7 +392,7 @@ static void ff_draw_rect_f(Frame* restrict, uint32_t, uint32_t, uint32_t, uint32
  *  @param ye     End Y (inclusive).
  *  @param value  32-bit RGBA colour.
  */
-static void ff_draw_line_v(Frame* restrict, uint32_t, uint32_t, uint32_t, const uint32_t);
+static void field_draw_line_v(Frame* restrict, uint32_t, uint32_t, uint32_t, const uint32_t);
 
 /** @brief Draw a horizontal line.
  *  @param frame  Target frame.
@@ -401,7 +401,7 @@ static void ff_draw_line_v(Frame* restrict, uint32_t, uint32_t, uint32_t, const 
  *  @param xe     End X (inclusive).
  *  @param value  32-bit RGBA colour.
  */
-static void ff_draw_line_h(Frame* restrict, uint32_t, uint32_t, uint32_t, const uint32_t);
+static void field_draw_line_h(Frame* restrict, uint32_t, uint32_t, uint32_t, const uint32_t);
 
 /** @brief Alpha-blend a source colour over a destination pixel by coverage.
  *  @param dst       Destination pixel value (0xRRGGBBAA).
@@ -411,7 +411,7 @@ static void ff_draw_line_h(Frame* restrict, uint32_t, uint32_t, uint32_t, const 
  *  @note Assumes source is opaque (alpha = 0xFF); result alpha is 0xFF.
  *        All palette colours are opaque, so this covers every UI use case.
  */
-[[nodiscard]] static inline uint32_t ff_blend_coverage(uint32_t dst, uint32_t src, float coverage) [[reproducible]];
+[[nodiscard]] static inline uint32_t field_blend_coverage(uint32_t dst, uint32_t src, float coverage) [[reproducible]];
 
 /** @brief Draw a filled antialiased circle (analytic SDF coverage).
  *  @param frame  Target frame.
@@ -423,7 +423,7 @@ static void ff_draw_line_h(Frame* restrict, uint32_t, uint32_t, uint32_t, const 
  *        (squared-distance early-out, no sqrt); only the ~2πr boundary pixels
  *        compute sqrtf + alpha blend for perfect box-filtered antialiasing.
  */
-static void ff_draw_sdf_circle_fill(Frame* restrict, float, float, float, uint32_t);
+static void field_draw_sdf_circle_fill(Frame* restrict, float, float, float, uint32_t);
 
 /** @brief Draw an antialiased circle outline (analytic SDF ring).
  *  @param frame     Target frame.
@@ -432,25 +432,34 @@ static void ff_draw_sdf_circle_fill(Frame* restrict, float, float, float, uint32
  *  @param r         Radius to the ring centreline in pixels.
  *  @param thickness Stroke thickness in pixels (1.0 = hairline).
  *  @param value     32-bit RGBA colour.
- *  @note Same SDF approach as ff_draw_sdf_circle_fill; coverage falls off linearly
+ *  @note Same SDF approach as field_draw_sdf_circle_fill; coverage falls off linearly
  *        across the ring band. Pixels in the hole (dist < r - thickness/2)
  *        and outside the outer edge are skipped via squared-distance tests.
  */
-static void ff_draw_sdf_circle_stroke(Frame* restrict, float, float, float, float, uint32_t);
+static void field_draw_sdf_circle_stroke(Frame* restrict, float, float, float, float, uint32_t);
+
+/** @brief Draw an antialiased line segment (analytic SDF capsule coverage).
+ *  @param frame      Target frame.
+ *  @param x0,y0      Segment start (sub-pixel precision).
+ *  @param x1,y1      Segment end.
+ *  @param half_width Half stroke width in pixels.
+ *  @param value      32-bit RGBA colour.
+ */
+static void field_draw_segment_aa(Frame* restrict, float, float, float, float, float, uint32_t);
 
 /** @brief Draw a bounding-box outline from an @ref ltrb32u.
  *  @param canvas  Target frame.
  *  @param r       Bounding box (read-only).
  *  @param colour  32-bit RGBA colour.
  */
-static void ff_draw_ltrb_o(Frame* restrict, const ltrb32u* restrict, const uint32_t);
+static void field_draw_ltrb_o(Frame* restrict, const ltrb32u* restrict, const uint32_t);
 
 /** @brief Draw a filled bounding box from an @ref ltrb32u.
  *  @param canvas  Target frame.
  *  @param r       Bounding box (read-only).
  *  @param colour  32-bit RGBA colour.
  */
-static void ff_draw_ltrb_f(Frame* restrict, const ltrb32u* restrict, const uint32_t);
+static void field_draw_ltrb_f(Frame* restrict, const ltrb32u* restrict, const uint32_t);
 
 /** @} */
 
@@ -463,7 +472,7 @@ static void ff_draw_ltrb_f(Frame* restrict, const ltrb32u* restrict, const uint3
  * @param byte   Byte index (0 = LSB, 3 = MSB).
  * @return The extracted 8-bit value.
  */
-[[nodiscard]] uint8_t ff_extract_byte(uint32_t value, uint_fast8_t byte) [[reproducible]] {
+[[nodiscard]] uint8_t field_extract_byte(uint32_t value, uint_fast8_t byte) [[reproducible]] {
     return (value >> (byte * 8)) & 0xFF;
 }
 
@@ -474,7 +483,7 @@ static void ff_draw_ltrb_f(Frame* restrict, const ltrb32u* restrict, const uint3
  *  @param h  Target height in pixels.
  *  @return Screen-space pixel coordinates.
  */
-[[nodiscard]] point32u ff_uv_to_screen(float x, float y, uint32_t w, uint32_t h) [[reproducible]] {
+[[nodiscard]] point32u field_uv_to_screen(float x, float y, uint32_t w, uint32_t h) [[reproducible]] {
     point32u s = {
         .x = (uint32_t)(x * (float)w),
         .y = (uint32_t)(y * (float)h)
@@ -489,7 +498,7 @@ static void ff_draw_ltrb_f(Frame* restrict, const ltrb32u* restrict, const uint3
  *  @param h  Source height in pixels.
  *  @return Normalised UV coordinates (Y: 0 at bottom, 1 at top).
  */
-[[nodiscard]] point ff_screen_to_uv(uint32_t x, uint32_t y, uint32_t w, uint32_t h) [[reproducible]] {
+[[nodiscard]] point field_screen_to_uv(uint32_t x, uint32_t y, uint32_t w, uint32_t h) [[reproducible]] {
     point n = {
         .x =  (float)x / (float)w,
         .y =  1.0f - (float)y / (float)h
@@ -504,7 +513,7 @@ static void ff_draw_ltrb_f(Frame* restrict, const ltrb32u* restrict, const uint3
  *  @param a  Alpha (0–255).
  *  @return Packed 0xRRGGBBAA colour.
  */
-[[nodiscard]] static uint32_t ff_hsva_to_rgba(uint8_t h, uint8_t s, uint8_t v, uint8_t a) [[reproducible]] {
+[[nodiscard]] static uint32_t field_hsva_to_rgba(uint8_t h, uint8_t s, uint8_t v, uint8_t a) [[reproducible]] {
     const uint8_t region = h / 43;
     const uint8_t remainder = (h - region * 43) * 6;
 
@@ -529,11 +538,11 @@ static void ff_draw_ltrb_f(Frame* restrict, const ltrb32u* restrict, const uint3
  *  @param alpha  Alpha value (0–255).
  *  @return Packed 0xRRGGBBAA colour.
  */
-[[nodiscard]] uint32_t ff_index_to_hsv(uint32_t index, uint8_t alpha) {
+[[nodiscard]] uint32_t field_index_to_hsv(uint32_t index, uint8_t alpha) {
     const uint8_t hue = (index * 137) & 0xFF;
     constexpr uint8_t sat = 204;
     constexpr uint8_t val = 230;
-    return ff_hsva_to_rgba(hue, sat, val, alpha);
+    return field_hsva_to_rgba(hue, sat, val, alpha);
 }
 
 /** Frame Operations **********************************************************************************************************/
@@ -544,7 +553,7 @@ static void ff_draw_ltrb_f(Frame* restrict, const ltrb32u* restrict, const uint3
  *  @param y      Pixel Y coordinate.
  *  @param value  32-bit RGBA pixel value.
  */
-static inline void ff_frame_set(Frame* restrict frame, uint32_t x, uint32_t y, uint32_t value) {
+static inline void field_frame_set(Frame* restrict frame, uint32_t x, uint32_t y, uint32_t value) {
     if(x < frame->width && y < frame->height)
     frame->data[x + y * frame->width] = value;
 }
@@ -555,7 +564,7 @@ static inline void ff_frame_set(Frame* restrict frame, uint32_t x, uint32_t y, u
  *  @param y      Pixel Y coordinate.
  *  @return 32-bit RGBA pixel value.
  */
-[[nodiscard]] static inline uint32_t ff_frame_get(const Frame* restrict frame, uint32_t x, uint32_t y) {
+[[nodiscard]] static inline uint32_t field_frame_get(const Frame* restrict frame, uint32_t x, uint32_t y) {
     if(x < frame->width && y < frame->height) return frame->data[x + y * frame->width];
     return frame->data[0];
 }
@@ -563,18 +572,18 @@ static inline void ff_frame_set(Frame* restrict frame, uint32_t x, uint32_t y, u
 /** @brief Clear the entire frame buffer to zero (transparent black).
  *  @param frame  Target frame.
  */
-static inline void ff_frame_clr(Frame* restrict frame) {
+static inline void field_frame_clr(Frame* restrict frame) {
     memset(frame->data, 0, frame->height * frame->width * sizeof(uint32_t));
-    ff_frame_mark(frame, 0, 0, (int32_t)frame->width - 1, (int32_t)frame->height - 1);
+    field_frame_mark(frame, 0, 0, (int32_t)frame->width - 1, (int32_t)frame->height - 1);
 }
 
 /** @brief Fill the entire frame with a single colour value.
  *  @param frame  Target frame.
  *  @param value  32-bit RGBA fill value.
  */
-static inline void ff_frame_fill(Frame* restrict frame, uint32_t value) {
+static inline void field_frame_fill(Frame* restrict frame, uint32_t value) {
     for(uint32_t i = 0; i < (frame->height * frame->width); ++i) frame->data[i] = value;
-    ff_frame_mark(frame, 0, 0, (int32_t)frame->width - 1, (int32_t)frame->height - 1);
+    field_frame_mark(frame, 0, 0, (int32_t)frame->width - 1, (int32_t)frame->height - 1);
 }
 
 /** @brief Allocate and zero-initialise a frame buffer (exact capacity).
@@ -582,8 +591,8 @@ static inline void ff_frame_fill(Frame* restrict frame, uint32_t value) {
  *  @param x      Width in pixels.
  *  @param y      Height in pixels.
  */
-static inline void ff_frame_init(Frame* restrict frame, uint32_t x, uint32_t y) {
-    ff_frame_init_cap(frame, x, y, (size_t)x * y);
+static inline void field_frame_init(Frame* restrict frame, uint32_t x, uint32_t y) {
+    field_frame_init_cap(frame, x, y, (size_t)x * y);
 }
 
 /** @brief Allocate and zero-initialise a frame buffer with explicit capacity.
@@ -592,7 +601,7 @@ static inline void ff_frame_init(Frame* restrict frame, uint32_t x, uint32_t y) 
  *  @param y         Height in pixels.
  *  @param capacity  Allocated pixel count (must be >= x × y).
  */
-static inline void ff_frame_init_cap(Frame* restrict frame, uint32_t x, uint32_t y, size_t capacity) {
+static inline void field_frame_init_cap(Frame* restrict frame, uint32_t x, uint32_t y, size_t capacity) {
     frame->width     = x;
     frame->height    = y;
     frame->capacity  = capacity;
@@ -616,7 +625,7 @@ static inline void ff_frame_init_cap(Frame* restrict frame, uint32_t x, uint32_t
  *  @param grow_num  Grow-step numerator (must be >= 1).
  *  @param grow_den  Grow-step denominator (must be >= 1).
  */
-static inline void ff_frame_resize(Frame* restrict frame, uint32_t w, uint32_t h,
+static inline void field_frame_resize(Frame* restrict frame, uint32_t w, uint32_t h,
                                    uint32_t grow_num, uint32_t grow_den) {
     if(w == 0 || h == 0) return;
     if(w == frame->width && h == frame->height) return;
@@ -668,13 +677,13 @@ static inline void ff_frame_resize(Frame* restrict frame, uint32_t w, uint32_t h
 
     frame->width  = w;
     frame->height = h;
-    ff_frame_mark(frame, 0, 0, (int32_t)w - 1, (int32_t)h - 1);
+    field_frame_mark(frame, 0, 0, (int32_t)w - 1, (int32_t)h - 1);
 }
 
 /** @brief Free the frame's pixel buffer (does not free the Frame struct itself).
  *  @param frame  Frame whose data to free.
  */
-static inline void ff_frame_flush(Frame* restrict frame) {
+static inline void field_frame_flush(Frame* restrict frame) {
     free(frame->data);
 }
 
@@ -684,14 +693,14 @@ static inline void ff_frame_flush(Frame* restrict frame) {
  *           this so the backend can upload only the changed region
  *           (dirty-rect texturing) instead of the whole layer. Cost is a
  *           few integer compares per primitive — deliberately NOT per pixel
- *           in ff_frame_set(), which stays mark-free.
+ *           in field_frame_set(), which stays mark-free.
  *  @param frame  Target frame.
  *  @param l      Left edge (inclusive).
  *  @param t      Top edge (inclusive).
  *  @param r      Right edge (inclusive).
  *  @param b      Bottom edge (inclusive).
  */
-static inline void ff_frame_mark(Frame* restrict frame, int32_t l, int32_t t, int32_t r, int32_t b) {
+static inline void field_frame_mark(Frame* restrict frame, int32_t l, int32_t t, int32_t r, int32_t b) {
     /* Clamp to frame bounds. The post-clamp degenerate check below also
      * catches inputs that were degenerate before clamping (e.g. r < l),
      * so no separate pre-clamp check is needed — saves two compares on
@@ -728,7 +737,7 @@ static inline void ff_frame_mark(Frame* restrict frame, int32_t l, int32_t t, in
 /** @brief Reset a frame's dirty rectangle (call after the region was uploaded).
  *  @param frame  Target frame.
  */
-static inline void ff_frame_dirty_reset(Frame* restrict frame) {
+static inline void field_frame_dirty_reset(Frame* restrict frame) {
     frame->is_dirty = false;
 }
 
@@ -736,22 +745,22 @@ static inline void ff_frame_dirty_reset(Frame* restrict frame) {
  *  @param target  Destination frame.
  *  @param source  Source frame.
  */
-static inline void ff_frame_copy(Frame* restrict target, const Frame* restrict source) {
+static inline void field_frame_copy(Frame* restrict target, const Frame* restrict source) {
     for(uint32_t i = 0; i < target->height * target->width; i++) target->data[i] = source->data[i];
-    ff_frame_mark(target, 0, 0, (int32_t)target->width - 1, (int32_t)target->height - 1);
+    field_frame_mark(target, 0, 0, (int32_t)target->width - 1, (int32_t)target->height - 1);
 }
 
-/** @brief Copy source to target, recoloring each pixel via ff_index_to_hsv.
+/** @brief Copy source to target, recoloring each pixel via field_index_to_hsv.
  *  @param target  Destination frame.
  *  @param source  Source frame (used as stencil index).
  *  @param alpha   Alpha value for the recolored output.
  */
-static void ff_frame_copy_with_alpha(Frame* restrict target, const Frame* restrict source, uint8_t alpha) {
+static void field_frame_copy_with_alpha(Frame* restrict target, const Frame* restrict source, uint8_t alpha) {
     for(uint32_t i = 0; i < target->height * target->width; ++i) {
-        auto data = ff_index_to_hsv(source->data[i] + 0x2, alpha);
+        auto data = field_index_to_hsv(source->data[i] + 0x2, alpha);
         target->data[i] = data;
     }
-    ff_frame_mark(target, 0, 0, (int32_t)target->width - 1, (int32_t)target->height - 1);
+    field_frame_mark(target, 0, 0, (int32_t)target->width - 1, (int32_t)target->height - 1);
 }
 
 /** @brief Copy source to target at a pixel offset, skipping transparent (zero) pixels.
@@ -760,15 +769,15 @@ static void ff_frame_copy_with_alpha(Frame* restrict target, const Frame* restri
  *  @param xo      X offset in target.
  *  @param yo      Y offset in target.
  */
-static inline void ff_frame_copy_at(Frame* restrict target, const Frame* restrict source, uint32_t xo, uint32_t yo) {
-    ff_frame_mark(target, (int32_t)xo, (int32_t)yo,
+static inline void field_frame_copy_at(Frame* restrict target, const Frame* restrict source, uint32_t xo, uint32_t yo) {
+    field_frame_mark(target, (int32_t)xo, (int32_t)yo,
                   (int32_t)(xo + source->width - 1),
                   (int32_t)(yo + source->height - 1));
     for(uint32_t y = 0; y < source->height; y++) {
         for(uint32_t x = 0; x < source->width; x++) {
-            auto data = ff_frame_get(source, x, y);
+            auto data = field_frame_get(source, x, y);
             if(data)
-                ff_frame_set(target, x + xo, y + yo, data);
+                field_frame_set(target, x + xo, y + yo, data);
         }
     }
 }
@@ -783,16 +792,16 @@ static inline void ff_frame_copy_at(Frame* restrict target, const Frame* restric
  *  @param b       Bottom edge (inclusive).
  *  @param colour  32-bit RGBA colour.
  */
-static inline void ff_draw_rect_o(Frame* restrict frame, uint32_t l, uint32_t t, uint32_t r, uint32_t b, const uint32_t colour) {
-    ff_frame_mark(frame, (int32_t)l, (int32_t)t, (int32_t)r, (int32_t)b);
+static inline void field_draw_rect_o(Frame* restrict frame, uint32_t l, uint32_t t, uint32_t r, uint32_t b, const uint32_t colour) {
+    field_frame_mark(frame, (int32_t)l, (int32_t)t, (int32_t)r, (int32_t)b);
     for(uint32_t i = l; i <= r; i++) {
-        ff_frame_set(frame, i, t, colour);
-        ff_frame_set(frame, i, b, colour);
+        field_frame_set(frame, i, t, colour);
+        field_frame_set(frame, i, b, colour);
     }
 
     for(uint32_t i = t; i <= b; i++) {
-        ff_frame_set(frame, l, i, colour);
-        ff_frame_set(frame, r, i, colour);
+        field_frame_set(frame, l, i, colour);
+        field_frame_set(frame, r, i, colour);
     }
 }
 
@@ -804,11 +813,11 @@ static inline void ff_draw_rect_o(Frame* restrict frame, uint32_t l, uint32_t t,
  *  @param b       Bottom edge (inclusive).
  *  @param colour  32-bit RGBA colour.
  */
-static inline void ff_draw_rect_f(Frame* restrict frame, uint32_t l, uint32_t t, uint32_t r, uint32_t b, const uint32_t colour) {
-    ff_frame_mark(frame, (int32_t)l, (int32_t)t, (int32_t)r, (int32_t)b);
+static inline void field_draw_rect_f(Frame* restrict frame, uint32_t l, uint32_t t, uint32_t r, uint32_t b, const uint32_t colour) {
+    field_frame_mark(frame, (int32_t)l, (int32_t)t, (int32_t)r, (int32_t)b);
     for(uint32_t y = t; y <= b; ++y) {
         for(uint32_t x = l; x <= r; ++x) {
-            ff_frame_set(frame, x, y, colour);
+            field_frame_set(frame, x, y, colour);
         }
     }
 }
@@ -820,10 +829,10 @@ static inline void ff_draw_rect_f(Frame* restrict frame, uint32_t l, uint32_t t,
  *  @param ye     End Y (inclusive).
  *  @param value  32-bit RGBA colour.
  */
-static inline void ff_draw_line_v(Frame* restrict frame, uint32_t x, uint32_t yo, uint32_t ye, const uint32_t value) {
-    ff_frame_mark(frame, (int32_t)x, (int32_t)yo, (int32_t)x, (int32_t)ye);
+static inline void field_draw_line_v(Frame* restrict frame, uint32_t x, uint32_t yo, uint32_t ye, const uint32_t value) {
+    field_frame_mark(frame, (int32_t)x, (int32_t)yo, (int32_t)x, (int32_t)ye);
     for(uint32_t y = yo; y <= ye; ++y)
-        ff_frame_set(frame, x, y, value);
+        field_frame_set(frame, x, y, value);
 }
 
 /** @brief Draw a horizontal line.
@@ -833,10 +842,10 @@ static inline void ff_draw_line_v(Frame* restrict frame, uint32_t x, uint32_t yo
  *  @param xe     End X (inclusive).
  *  @param value  32-bit RGBA colour.
  */
-static inline void ff_draw_line_h(Frame* restrict frame, uint32_t y, uint32_t xo, uint32_t xe, const uint32_t value) {
-    ff_frame_mark(frame, (int32_t)xo, (int32_t)y, (int32_t)xe, (int32_t)y);
+static inline void field_draw_line_h(Frame* restrict frame, uint32_t y, uint32_t xo, uint32_t xe, const uint32_t value) {
+    field_frame_mark(frame, (int32_t)xo, (int32_t)y, (int32_t)xe, (int32_t)y);
     for(uint32_t x = xo; x <= xe; ++x)
-        ff_frame_set(frame, x, y, value);
+        field_frame_set(frame, x, y, value);
 }
 
 /** @brief Alpha-blend a source colour over a destination pixel by coverage.
@@ -847,7 +856,7 @@ static inline void ff_draw_line_h(Frame* restrict frame, uint32_t y, uint32_t xo
  *  @note Assumes source is opaque (alpha = 0xFF); result alpha is 0xFF.
  *        All palette colours are opaque, so this covers every UI use case.
  */
-[[nodiscard]] static inline uint32_t ff_blend_coverage(uint32_t dst, uint32_t src, float coverage) [[reproducible]] {
+[[nodiscard]] static inline uint32_t field_blend_coverage(uint32_t dst, uint32_t src, float coverage) [[reproducible]] {
     const float inv = 1.0f - coverage;
     // Unpack RGB channels (pixel format: 0xRRGGBBAA)
     const float sr = (float)((src >> 24) & 0xFFu);
@@ -873,7 +882,7 @@ static inline void ff_draw_line_h(Frame* restrict frame, uint32_t y, uint32_t xo
  *        (squared-distance early-out, no sqrt); only the ~2πr boundary pixels
  *        compute sqrtf + alpha blend for perfect box-filtered antialiasing.
  */
-static void ff_draw_sdf_circle_fill(Frame* restrict frame, float xc, float yc, float r, uint32_t value) {
+static void field_draw_sdf_circle_fill(Frame* restrict frame, float xc, float yc, float r, uint32_t value) {
     if (r <= 0.0f) return;
 
     // Bounding box with 1px margin for the AA fringe
@@ -882,7 +891,7 @@ static void ff_draw_sdf_circle_fill(Frame* restrict frame, float xc, float yc, f
     const int32_t rr = (int32_t)ceilf (xc + r + 1.0f);
     const int32_t b  = (int32_t)ceilf (yc + r + 1.0f);
 
-    ff_frame_mark(frame, l, t, rr, b);
+    field_frame_mark(frame, l, t, rr, b);
 
     // Squared radii for sqrt-free early-out:
     //   dist <= r_inner  →  full coverage (direct write, no blend)
@@ -917,7 +926,7 @@ static void ff_draw_sdf_circle_fill(Frame* restrict frame, float xc, float yc, f
                 // Boundary pixel — sqrt + blend (~2πr pixels total)
                 const float dist     = sqrtf(d_sq);
                 const float coverage = r_outer - dist;  // linear falloff 0..1
-                row[px] = ff_blend_coverage(row[px], value, coverage);
+                row[px] = field_blend_coverage(row[px], value, coverage);
             }
         }
     }
@@ -930,11 +939,11 @@ static void ff_draw_sdf_circle_fill(Frame* restrict frame, float xc, float yc, f
  *  @param r         Radius to the ring centreline in pixels.
  *  @param thickness Stroke thickness in pixels (1.0 = hairline).
  *  @param value     32-bit RGBA colour.
- *  @note Same SDF approach as ff_draw_sdf_circle_fill; coverage falls off linearly
+ *  @note Same SDF approach as field_draw_sdf_circle_fill; coverage falls off linearly
  *        across the ring band. Pixels in the hole (dist < r - thickness/2)
  *        and outside the outer edge are skipped via squared-distance tests.
  */
-static inline void ff_draw_sdf_circle_stroke(Frame* restrict frame, float xc, float yc, float r, float thickness, uint32_t value) {
+static inline void field_draw_sdf_circle_stroke(Frame* restrict frame, float xc, float yc, float r, float thickness, uint32_t value) {
     if (thickness <= 0.0f) return;
 
     const float half_t = thickness * 0.5f;
@@ -945,7 +954,7 @@ static inline void ff_draw_sdf_circle_stroke(Frame* restrict frame, float xc, fl
     const int32_t rr = (int32_t)ceilf (xc + r + half_t + 1.0f);
     const int32_t b  = (int32_t)ceilf (yc + r + half_t + 1.0f);
 
-    ff_frame_mark(frame, l, t, rr, b);
+    field_frame_mark(frame, l, t, rr, b);
 
     // Squared radii for sqrt-free early-out:
     //   dist >= r_outer  →  outside the ring (skip)
@@ -983,17 +992,79 @@ static inline void ff_draw_sdf_circle_stroke(Frame* restrict frame, float xc, fl
             if (coverage >= 1.0f) {
                 row[px] = value;                    // fully covered
             } else {
-                row[px] = ff_blend_coverage(row[px], value, coverage);
+                row[px] = field_blend_coverage(row[px], value, coverage);
             }
         }
     }
 }
 
+/** @brief Draw an antialiased line segment (analytic SDF capsule coverage).
+ *  @param frame      Target frame.
+ *  @param x0,y0      Segment start (sub-pixel precision).
+ *  @param x1,y1      Segment end.
+ *  @param half_width Half stroke width in pixels (1.0 = ~2px visible line).
+ *  @param value      32-bit RGBA colour.
+ *  @note Same SDF approach as field_draw_sdf_circle_stroke: interior pixels are
+ *        written directly (squared-distance early-out, no sqrt); only the ~fringe
+ *        pixels compute sqrtf + blend. Distance is point-to-segment (t clamped
+ *        to [0,1]), so caps are round.
+ */
+static inline void field_draw_segment_aa(Frame* restrict frame,
+                                       float x0, float y0, float x1, float y1,
+                                       float half_width, uint32_t value) {
+    if (half_width <= 0.0f) return;
+
+    const float hw = half_width + 0.5f;             // +0.5 for the AA fringe
+    const int32_t l  = (int32_t)floorf(fminf(x0, x1) - hw - 1.0f);
+    const int32_t t  = (int32_t)floorf(fminf(y0, y1) - hw - 1.0f);
+    const int32_t rr = (int32_t)ceilf (fmaxf(x0, x1) + hw + 1.0f);
+    const int32_t b  = (int32_t)ceilf (fmaxf(y0, y1) + hw + 1.0f);
+
+    field_frame_mark(frame, l, t, rr, b);
+
+    const float r_outer_sq = hw * hw;
+
+    const int32_t x0c = l  < 0 ? 0 : l;
+    const int32_t x1c = rr >= (int32_t)frame->width  ? (int32_t)frame->width  - 1 : rr;
+    const int32_t y0c = t  < 0 ? 0 : t;
+    const int32_t y1c = b  >= (int32_t)frame->height ? (int32_t)frame->height - 1 : b;
+
+    const float dx = x1 - x0;
+    const float dy = y1 - y0;
+    const float len_sq = dx * dx + dy * dy;
+
+    const uint32_t w = frame->width;
+
+    for (int32_t py = y0c; py <= y1c; ++py) {
+        const float cy = (float)py + 0.5f;
+        uint32_t* restrict row = frame->data + (uint32_t)py * w;
+        for (int32_t px = x0c; px <= x1c; ++px) {
+            const float cx = (float)px + 0.5f;
+            /* Closest point on the segment to the pixel centre. */
+            float u = 0.0f;
+            if (len_sq > 1e-12f) {
+                u = ((cx - x0) * dx + (cy - y0) * dy) / len_sq;
+                if (u < 0.0f) u = 0.0f; else if (u > 1.0f) u = 1.0f;
+            }
+            const float ex = cx - (x0 + u * dx);
+            const float ey = cy - (y0 + u * dy);
+            const float d_sq = ex * ex + ey * ey;
+
+            if (d_sq >= r_outer_sq) continue;
+
+            const float dist = sqrtf(d_sq);
+            const float coverage = hw - dist;      // linear falloff 0..1
+            if (coverage >= 1.0f) row[px] = value;
+            else if (coverage > 0.0f) row[px] = field_blend_coverage(row[px], value, coverage);
+        }
+    }
+}
+
 /** @brief Draw a single glyph from a bitmap font (no dirty-rect mark).
- *  @details Pixel-writing core shared by @ref ff_draw_glyph and
- *           @ref ffDrawTextLabel. Callers that batch multiple glyphs
+ *  @details Pixel-writing core shared by @ref field_draw_glyph and
+ *           @ref fieldDrawTextLabel. Callers that batch multiple glyphs
  *           (e.g. text labels) should mark the full label bounds once
- *           and call this per glyph — avoids N redundant ff_frame_mark
+ *           and call this per glyph — avoids N redundant field_frame_mark
  *           calls for an N-character string.
  *  @param frame   Target frame.
  *  @param font    Font bitmap (size bytes per glyph, row-major: MSB = leftmost pixel).
@@ -1005,9 +1076,9 @@ static inline void ff_draw_sdf_circle_stroke(Frame* restrict frame, float xc, fl
  *  @details Fast path: when the glyph is fully on-screen, writes go directly
  *           to @c frame->data with a hoisted row pointer — no per-pixel bounds
  *           checks or address multiplies. Empty rows are skipped entirely.
- *           Clipped glyphs fall back to bounds-checked @ref ff_frame_set.
+ *           Clipped glyphs fall back to bounds-checked @ref field_frame_set.
  */
-static inline void ff_draw_glyph_core(Frame* restrict frame, const uint8_t* restrict font, uint32_t size, uint32_t id, uint32_t l, uint32_t t, const uint32_t colour) {
+static inline void field_draw_glyph_core(Frame* restrict frame, const uint8_t* restrict font, uint32_t size, uint32_t id, uint32_t l, uint32_t t, const uint32_t colour) {
     const uint8_t* glyph = font + id * size;
 
     /* Fast path: glyph fully on-screen — direct writes, no per-pixel bounds checks. */
@@ -1029,7 +1100,7 @@ static inline void ff_draw_glyph_core(Frame* restrict frame, const uint8_t* rest
             uint8_t row = glyph[y];
             if(row == 0) continue;
             for(uint32_t x = 0; x < size; x++) {
-                if(row & 0x80) ff_frame_set(frame, x + l, y + t, colour);
+                if(row & 0x80) field_frame_set(frame, x + l, y + t, colour);
                 row <<= 1;
             }
         }
@@ -1044,11 +1115,11 @@ static inline void ff_draw_glyph_core(Frame* restrict frame, const uint8_t* rest
  *  @param l       Left pixel position.
  *  @param t       Top pixel position.
  *  @param colour  32-bit RGBA colour.
- *  @details Marks the glyph bounds then delegates to @ref ff_draw_glyph_core.
+ *  @details Marks the glyph bounds then delegates to @ref field_draw_glyph_core.
  */
-static inline void ff_draw_glyph(Frame* restrict frame, const uint8_t* restrict font, uint32_t size, uint32_t id, uint32_t l, uint32_t t, const uint32_t colour) {
-    ff_frame_mark(frame, (int32_t)l, (int32_t)t, (int32_t)(l + size - 1), (int32_t)(t + size - 1));
-    ff_draw_glyph_core(frame, font, size, id, l, t, colour);
+static inline void field_draw_glyph(Frame* restrict frame, const uint8_t* restrict font, uint32_t size, uint32_t id, uint32_t l, uint32_t t, const uint32_t colour) {
+    field_frame_mark(frame, (int32_t)l, (int32_t)t, (int32_t)(l + size - 1), (int32_t)(t + size - 1));
+    field_draw_glyph_core(frame, font, size, id, l, t, colour);
 }
 
 /** @brief Draw a text label using the embedded bitmap font.
@@ -1062,18 +1133,18 @@ static inline void ff_draw_glyph(Frame* restrict frame, const uint8_t* restrict 
  *  @param _h      Unused (reserved for future clipping).
  *  @param colour  32-bit RGBA colour.
  *  @details Marks the full label bounds once, then draws each glyph via
- *           @ref ff_draw_glyph_core — one ff_frame_mark call total instead
+ *           @ref field_draw_glyph_core — one field_frame_mark call total instead
  *           of N+1.
  */
-static inline void ffDrawTextLabel(Frame* restrict frame, const uint8_t* restrict font, uint32_t size, const char* restrict text, uint32_t l, uint32_t t, uint32_t, uint32_t, const uint32_t colour) {
+static inline void fieldDrawTextLabel(Frame* restrict frame, const uint8_t* restrict font, uint32_t size, const char* restrict text, uint32_t l, uint32_t t, uint32_t, uint32_t, const uint32_t colour) {
     uint32_t n = strlen(text);
-    ff_frame_mark(frame, (int32_t)l, (int32_t)t, (int32_t)(l + n * size - 1), (int32_t)(t + size - 1));
+    field_frame_mark(frame, (int32_t)l, (int32_t)t, (int32_t)(l + n * size - 1), (int32_t)(t + size - 1));
     for(uint32_t i = 0; i < n; i++) {
         /* Cast to uint8_t first: char may be signed, and glyphs 96+ (special
          * symbols) are encoded as raw bytes 128-255 in the label string.
          * Without the cast, byte 128 becomes -128 (signed char), and
          * -128 - 32 = -160 wraps to a huge uint32_t glyph index (OOB read). */
-        ff_draw_glyph_core(frame, font, size, (uint8_t)text[i] - 32, l + i * size, t, colour);
+        field_draw_glyph_core(frame, font, size, (uint8_t)text[i] - 32, l + i * size, t, colour);
     }
 }
 
@@ -1085,28 +1156,28 @@ static inline void ffDrawTextLabel(Frame* restrict frame, const uint8_t* restric
  *  @param h        Frame height in pixels.
  *  @param nframes  Number of animation frames.
  */
-static inline void ff_sprite_init(Sprite* restrict sprite, uint32_t w, uint32_t h, uint32_t nframes) {
+static inline void field_sprite_init(Sprite* restrict sprite, uint32_t w, uint32_t h, uint32_t nframes) {
     Frame temp;
-    ff_frame_init(&temp, w, h);
+    field_frame_init(&temp, w, h);
 
     sprite->data = (Frame*)malloc(nframes * sizeof(temp));
     sprite->width = w;
     sprite->height = h;
     sprite->nframes = nframes;
 
-    ff_frame_flush(&temp);
+    field_frame_flush(&temp);
     
     for(uint32_t i = 0; i < sprite->nframes; i++) {
-        ff_frame_init(&sprite->data[i], w, h);
+        field_frame_init(&sprite->data[i], w, h);
     }
 }
 
 /** @brief Free all frame buffers and the sprite's frame array.
  *  @param sprite  Sprite to release.
  */
-static inline void ff_sprite_flush(Sprite* restrict sprite) {
+static inline void field_sprite_flush(Sprite* restrict sprite) {
     for(uint32_t i = 0; i < sprite->nframes; i++) {
-        ff_frame_flush(&sprite->data[i]);
+        field_frame_flush(&sprite->data[i]);
     }
     free(sprite->data);
 }
@@ -1117,11 +1188,11 @@ static inline void ff_sprite_flush(Sprite* restrict sprite) {
  *  @param sprite  Target sprite (must be pre-allocated with matching dimensions).
  *  @param frame   Source stripe image.
  */
-static inline void ff_sprite_load_stripe(Sprite* restrict sprite, const Frame* restrict frame) {
+static inline void field_sprite_load_stripe(Sprite* restrict sprite, const Frame* restrict frame) {
     for(uint32_t i = 0; i < sprite->nframes; i++) {
         for(uint32_t y = 0; y < sprite->height; y++) {
             for(uint32_t x = 0; x < sprite->width; x++) {
-                ff_frame_set(&sprite->data[i], x, y, ff_frame_get(frame, x, y + (i * sprite->height)));
+                field_frame_set(&sprite->data[i], x, y, field_frame_get(frame, x, y + (i * sprite->height)));
             }
         }
     }
@@ -1132,15 +1203,15 @@ static inline void ff_sprite_load_stripe(Sprite* restrict sprite, const Frame* r
  *  @param r       Bounding box (left, top, right, bottom).
  *  @param colour  32-bit RGBA colour.
  */
-static inline void ff_draw_ltrb_o(Frame* restrict canvas, const ltrb32u* restrict r, const uint32_t colour) {
-    ff_frame_mark(canvas, (int32_t)r->l, (int32_t)r->t, (int32_t)r->r, (int32_t)r->b);
+static inline void field_draw_ltrb_o(Frame* restrict canvas, const ltrb32u* restrict r, const uint32_t colour) {
+    field_frame_mark(canvas, (int32_t)r->l, (int32_t)r->t, (int32_t)r->r, (int32_t)r->b);
     for(uint32_t i = r->l; i <= r->r; ++i) {
-        ff_frame_set(canvas, i, r->t, colour);
-        ff_frame_set(canvas, i, r->b, colour);
+        field_frame_set(canvas, i, r->t, colour);
+        field_frame_set(canvas, i, r->b, colour);
     }
     for(uint32_t i = r->t; i <= r->b; i++) {
-        ff_frame_set(canvas, r->l, i, colour);
-        ff_frame_set(canvas, r->r, i, colour);
+        field_frame_set(canvas, r->l, i, colour);
+        field_frame_set(canvas, r->r, i, colour);
     }
 }
 
@@ -1149,12 +1220,12 @@ static inline void ff_draw_ltrb_o(Frame* restrict canvas, const ltrb32u* restric
  *  @param r       Bounding box (left, top, right, bottom).
  *  @param colour  32-bit RGBA colour.
  */
-static inline void ff_draw_ltrb_f(Frame* restrict canvas, const ltrb32u* restrict r, const uint32_t colour)
+static inline void field_draw_ltrb_f(Frame* restrict canvas, const ltrb32u* restrict r, const uint32_t colour)
 {
-    ff_frame_mark(canvas, (int32_t)r->l, (int32_t)r->t, (int32_t)r->r, (int32_t)r->b);
+    field_frame_mark(canvas, (int32_t)r->l, (int32_t)r->t, (int32_t)r->r, (int32_t)r->b);
     for(uint32_t y = r->t; y <= r->b; ++y) {
         for(uint32_t x = r->l; x <= r->r; ++x) {
-            ff_frame_set(canvas, x, y, colour);
+            field_frame_set(canvas, x, y, colour);
         }
     }
 }
@@ -1178,7 +1249,7 @@ static inline void ff_draw_ltrb_f(Frame* restrict canvas, const ltrb32u* restric
  *  @param viewport_h  Viewport height in pixels.
  *  @param half_width  Half line width in pixels (e.g. 1.5 for a ~2px visible line).
  */
-static inline void ff_expand_polyline_aa(float* restrict out,
+static inline void field_expand_polyline_aa(float* restrict out,
                                          const float* restrict data,
                                          uint32_t count,
                                          float viewport_w,
