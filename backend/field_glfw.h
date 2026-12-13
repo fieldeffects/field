@@ -302,7 +302,7 @@ void* draw_field(void* arg)
     glfwSetFramebufferSizeCallback(window, framebuffer_size_callback);
 
     /* Initialize the rendering backend */
-    if (!renderer_init(&g_renderer, window, context->layer[FG]->width, context->layer[FG]->height))
+    if (!renderer_init(&g_renderer, RENDERER_WINDOW_GLFW(window), context->layer[FG]->width, context->layer[FG]->height))
     {
         fprintf(stderr, "Failed to initialize %s backend\n", RENDERER_NAME);
         glfwTerminate();
@@ -436,7 +436,7 @@ void* draw_field(void* arg)
         pthread_mutex_unlock(&_screen_lock);
 
         if (rw) {
-            const bool rok = renderer_resize(&g_renderer, window, rw, rh);
+            const bool rok = renderer_resize(&g_renderer, RENDERER_WINDOW_GLFW(window), rw, rh);
             printf("[resize] renderer_resize=%d\n", (int)rok); /* DIAGNOSTIC */
             if (rok) {
                 renderer_upload_layer(&g_renderer, R_LAYER_BG, context->layer[BG]->data, rw, rh);

@@ -34,8 +34,7 @@
  *   0=BG  1=NG  2=FG  3=TL  4=ST  5=DO
  ******************************************************************************************************************************/
 
-#define GLFW_INCLUDE_NONE
-#include <GLFW/glfw3.h>
+#include "renderer_window.h"
 
 #include <stdbool.h>
 #include <stdint.h>
@@ -246,10 +245,26 @@ static PFNGLGETSTRINGPROC             pglGetString             = nullptr;
 #define glUniform4f             pglUniform4f
 #define glGetString             pglGetString
 
+/* GL proc loading differs per windowing library (glfwGetProcAddress vs
+ * SDL_GL_GetProcAddress); the current platform is fixed at compile time by
+ * the RendererWindow the host passes to renderer_init. */
+static RendererWindow g_rw_platform;
+static void* renderer_window_gl_proc(const char* name) {
+    switch (g_rw_platform.platform) {
+#if defined(FIELD_PLATFORM_GLFW)
+        case RENDERER_PLATFORM_GLFW: return (void*)glfwGetProcAddress(name);
+#endif
+#if defined(FIELD_PLATFORM_SDL3)
+        case RENDERER_PLATFORM_SDL3: return SDL_GL_GetProcAddress(name);
+#endif
+        default: return nullptr;
+    }
+}
+
 static bool load_gl_functions(void)
 {
     #define LOAD(func, pfn_type) \
-        p##func = (pfn_type)glfwGetProcAddress(#func); \
+        p##func = (pfn_type)renderer_window_gl_proc(#func); \
         if (!p##func) { fprintf(stderr, "Failed to load %s\n", #func); return false; }
 
     LOAD(glViewport,              PFNGLVIEWPORTPROC)
@@ -387,7 +402,7 @@ typedef struct {
  ******************************************************************************************************************************/
 
 typedef struct RendererContext {
-    GLFWwindow*  window;
+    RendererWindow window;
     uint32_t     width;
     uint32_t     height;
     GLuint       layer_textures[RENDERER_LAYER_COUNT];
@@ -450,11 +465,12 @@ static GLuint link_program(const char* vs_src, const char* fs_src)
  * Renderer interface implementation
  ******************************************************************************************************************************/
 
-[[nodiscard]] static bool renderer_init(RendererContext* restrict ctx, GLFWwindow* restrict window,
+[[nodiscard]] static bool renderer_init(RendererContext* restrict ctx, RendererWindow window,
                            uint32_t width, uint32_t height)
 {
     memset(ctx, 0, sizeof(*ctx));
     ctx->window = window;
+    g_rw_platform = window;
     ctx->width  = width;
     ctx->height = height;
 
@@ -533,7 +549,7 @@ static GLuint link_program(const char* vs_src, const char* fs_src)
  * and the layer textures (re-specified, so their content is lost — the caller
  * re-uploads via renderer_upload_layer). Pipelines, VAOs and VBOs are
  * size-independent and survive. */
-static bool renderer_resize(RendererContext* restrict ctx, GLFWwindow* restrict window, uint32_t width, uint32_t height)
+static bool renderer_resize(RendererContext* restrict ctx, RendererWindow window, uint32_t width, uint32_t height)
 {
     (void)window;
     if (width == 0 || height == 0) return false;
@@ -699,11 +715,19 @@ static void renderer_draw_line(RendererContext* restrict ctx,
                             scissor_l, scissor_t, scissor_w, scissor_h);
 }
 
-/* End frame: swap buffers. */
+/* End frame: swap buffers (per windowing platform). */
 static void renderer_end_frame(RendererContext* restrict ctx, uint32_t image_index)
 {
     (void)image_index;
-    glfwSwapBuffers(ctx->window);
+    switch (ctx->window.platform) {
+#if defined(FIELD_PLATFORM_GLFW)
+        case RENDERER_PLATFORM_GLFW: glfwSwapBuffers((GLFWwindow*)ctx->window.handle); break;
+#endif
+#if defined(FIELD_PLATFORM_SDL3)
+        case RENDERER_PLATFORM_SDL3: SDL_GL_SwapWindow((SDL_Window*)ctx->window.handle); break;
+#endif
+        default: break;
+    }
 }
 
 /* Cleanup. */

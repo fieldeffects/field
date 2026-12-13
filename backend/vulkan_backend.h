@@ -20,13 +20,12 @@
  *   fragment shader can apply procedural anti-aliasing (fwidth-based).
  ******************************************************************************************************************************/
 
-/* Vulkan headers must come before GLFW so that VkResult/VkInstance/etc.
- * are available when glfw3.h declares glfwCreateWindowSurface. */
+/* Vulkan headers must come before the platform window header so that
+ * VkResult/VkInstance/etc. are available to the GLFW/SDL3 declarations. */
 #define VK_USE_PLATFORM_XLIB_KHR 1
 #include <vulkan/vulkan.h>
 
-#define GLFW_INCLUDE_NONE
-#include <GLFW/glfw3.h>
+#include "renderer_window.h"
 
 #include <stdbool.h>
 #include <stdint.h>
@@ -172,8 +171,47 @@ typedef struct {
     uint32_t         height;
 
     /* Window handle (not owned) */
-    GLFWwindow*      window;
+    RendererWindow   window;
 } RendererContext;
+
+/* --- platform dispatch -------------------------------------------------------
+ * Instance extensions and surface creation differ per windowing library;
+ * dispatch on the RendererWindow platform tag. */
+static const char** renderer_window_instance_extensions(RendererWindow w, uint32_t* count) {
+    switch (w.platform) {
+#if defined(FIELD_PLATFORM_GLFW)
+        case RENDERER_PLATFORM_GLFW:
+            return glfwGetRequiredInstanceExtensions((int*)count);
+#endif
+#if defined(FIELD_PLATFORM_SDL3)
+        case RENDERER_PLATFORM_SDL3: {
+            Uint32 n = 0;
+            const char* const* exts = SDL_Vulkan_GetInstanceExtensions(&n);
+            *count = n;
+            return (const char**)exts;
+        }
+#endif
+        default:
+            *count = 0;
+            return nullptr;
+    }
+}
+
+static VkResult renderer_window_create_surface(RendererWindow w, VkInstance instance, VkSurfaceKHR* out) {
+    switch (w.platform) {
+#if defined(FIELD_PLATFORM_GLFW)
+        case RENDERER_PLATFORM_GLFW:
+            return glfwCreateWindowSurface(instance, (GLFWwindow*)w.handle, nullptr, out);
+#endif
+#if defined(FIELD_PLATFORM_SDL3)
+        case RENDERER_PLATFORM_SDL3:
+            return SDL_Vulkan_CreateSurface((SDL_Window*)w.handle, instance, nullptr, out)
+                   ? VK_SUCCESS : VK_ERROR_INITIALIZATION_FAILED;
+#endif
+        default:
+            return VK_ERROR_INITIALIZATION_FAILED;
+    }
+}
 
 /******************************************************************************************************************************
  * Helpers
@@ -835,7 +873,7 @@ static void vk_update_layer_texture(VkCommandBuffer cmd, RendererContext* ctx,
  * Initialization
  ******************************************************************************************************************************/
 
-[[nodiscard]] static bool renderer_init(RendererContext* restrict ctx, GLFWwindow* restrict window, uint32_t width, uint32_t height)
+[[nodiscard]] static bool renderer_init(RendererContext* restrict ctx, RendererWindow window, uint32_t width, uint32_t height)
 {
     memset(ctx, 0, sizeof(*ctx));
     ctx->window = window;
@@ -843,10 +881,10 @@ static void vk_update_layer_texture(VkCommandBuffer cmd, RendererContext* ctx,
     ctx->height = height;
 
     /* --- Instance --- */
-    uint32_t glfw_ext_count = 0;
-    const char** glfw_exts = glfwGetRequiredInstanceExtensions(&glfw_ext_count);
-    if (!glfw_exts) {
-        fprintf(stderr, "[Vulkan] GLFW did not report required extensions\n");
+    uint32_t ext_count = 0;
+    const char** exts = renderer_window_instance_extensions(window, &ext_count);
+    if (!exts) {
+        fprintf(stderr, "[Vulkan] windowing library did not report required extensions\n");
         return false;
     }
 
@@ -862,8 +900,8 @@ static void vk_update_layer_texture(VkCommandBuffer cmd, RendererContext* ctx,
     VkInstanceCreateInfo inst_info = {
         .sType                   = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO,
         .pApplicationInfo        = &app_info,
-        .enabledExtensionCount   = glfw_ext_count,
-        .ppEnabledExtensionNames = glfw_exts,
+        .enabledExtensionCount   = ext_count,
+        .ppEnabledExtensionNames = exts,
     };
 
     if (vkCreateInstance(&inst_info, nullptr, &ctx->instance) != VK_SUCCESS) {
@@ -872,7 +910,7 @@ static void vk_update_layer_texture(VkCommandBuffer cmd, RendererContext* ctx,
     }
 
     /* --- Surface --- */
-    if (glfwCreateWindowSurface(ctx->instance, window, nullptr, &ctx->surface) != VK_SUCCESS) {
+    if (renderer_window_create_surface(window, ctx->instance, &ctx->surface) != VK_SUCCESS) {
         fprintf(stderr, "[Vulkan] Failed to create window surface\n");
         return false;
     }
@@ -1412,7 +1450,7 @@ static void vk_update_layer_texture(VkCommandBuffer cmd, RendererContext* ctx,
  * layer textures start in UNDEFINED layout, which the full upload transitions
  * from; the per-frame dirty-rect path then works as usual. The render pass,
  * pipelines, descriptor sets and sync objects are extent-independent. */
-static bool renderer_resize(RendererContext* restrict ctx, GLFWwindow* restrict window, uint32_t width, uint32_t height)
+static bool renderer_resize(RendererContext* restrict ctx, RendererWindow window, uint32_t width, uint32_t height)
 {
     (void)window;
     if (width == 0 || height == 0) return false;
