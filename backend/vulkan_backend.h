@@ -21,8 +21,11 @@
  ******************************************************************************************************************************/
 
 /* Vulkan headers must come before the platform window header so that
- * VkResult/VkInstance/etc. are available to the GLFW/SDL3 declarations. */
-#define VK_USE_PLATFORM_XLIB_KHR 1
+ * VkResult/VkInstance/etc. are available to the GLFW/SDL3 declarations.
+ * Surface creation goes through SDL3 (SDL_Vulkan_CreateSurface), so no
+ * VK_USE_PLATFORM_* macro is needed — defining one would pull in
+ * platform headers (e.g. X11/Xlib.h on Linux, windows.h on Win32) that
+ * are unnecessary and may not exist. */
 #include <vulkan/vulkan.h>
 
 #include "renderer_window.h"
