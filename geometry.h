@@ -356,7 +356,8 @@ static void field_draw_glyph(Frame* restrict, const uint8_t* restrict, uint32_t,
  *  @param frame  Target frame.
  *  @param font   Font bitmap.
  *  @param size   Glyph width/height in pixels (character advance).
- *  @param text   Null-terminated string (ASCII 32–127).
+ *  @param text   Null-terminated string; each byte indexes the font directly
+ *                (glyph id = (uint8_t)byte, so the full CP437 range 0–255 works).
  *  @param l      Left pixel position.
  *  @param t      Top pixel position.
  *  @param _w     Unused (reserved).
@@ -1151,7 +1152,8 @@ static inline void field_draw_glyph(Frame* restrict frame, const uint8_t* restri
  *  @param frame   Target frame.
  *  @param font    Font bitmap (size bytes per glyph).
  *  @param size    Glyph width/height in pixels (character advance).
- *  @param text    Null-terminated string (ASCII 32–127).
+ *  @param text    Null-terminated string; each byte is a CP437 code point and
+ *                indexes the font directly (glyph id = (uint8_t)byte, 0–255).
  *  @param l       Left pixel position.
  *  @param t       Top pixel position.
  *  @param _w      Unused (reserved for future clipping).
@@ -1165,11 +1167,11 @@ static inline void fieldDrawTextLabel(Frame* restrict frame, const uint8_t* rest
     uint32_t n = strlen(text);
     field_frame_mark(frame, (int32_t)l, (int32_t)t, (int32_t)(l + n * size - 1), (int32_t)(t + size - 1));
     for(uint32_t i = 0; i < n; i++) {
-        /* Cast to uint8_t first: char may be signed, and glyphs 96+ (special
-         * symbols) are encoded as raw bytes 128-255 in the label string.
-         * Without the cast, byte 128 becomes -128 (signed char), and
-         * -128 - 32 = -160 wraps to a huge uint32_t glyph index (OOB read). */
-        field_draw_glyph_core(frame, font, size, (uint8_t)text[i] - 32, l + i * size, t, colour);
+        /* Cast to uint8_t first: char may be signed, and CP437 code points
+         * 128-255 are stored as raw bytes in the label string. Without the
+         * cast, byte 128 becomes -128 (signed char) and wraps to a huge
+         * uint32_t glyph index (OOB read). */
+        field_draw_glyph_core(frame, font, size, (uint8_t)text[i], l + i * size, t, colour);
     }
 }
 
