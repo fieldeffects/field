@@ -569,6 +569,19 @@ static inline void field_frame_set(Frame* restrict frame, uint32_t x, uint32_t y
     return frame->data[0];
 }
 
+/** @brief Clamp a [lo,hi] pixel range to [0, frame_max-1]; false when the range
+ *         is empty after clamping. The rect/line draw helpers loop over uint32
+ *         bounds, so an unclamped edge — in particular a negative (wrapped to
+ *         ~2^32) value from an off-screen rect — would spin the loop ~2^32
+ *         times (an effective hang). Always clamp before looping.
+ *         field_frame_set/field_frame_get already no-op out of bounds, so
+ *         clamping preserves the visible result exactly. */
+static inline bool field_clamp_range(int32_t* restrict lo, int32_t* restrict hi, int32_t frame_max) {
+    if(*lo < 0) *lo = 0;
+    if(*hi > frame_max - 1) *hi = frame_max - 1;
+    return *lo <= *hi;
+}
+
 /** @brief Clear the entire frame buffer to zero (transparent black).
  *  @param frame  Target frame.
  */
@@ -794,14 +807,17 @@ static inline void field_frame_copy_at(Frame* restrict target, const Frame* rest
  */
 static inline void field_draw_rect_o(Frame* restrict frame, uint32_t l, uint32_t t, uint32_t r, uint32_t b, const uint32_t colour) {
     field_frame_mark(frame, (int32_t)l, (int32_t)t, (int32_t)r, (int32_t)b);
-    for(uint32_t i = l; i <= r; i++) {
-        field_frame_set(frame, i, t, colour);
-        field_frame_set(frame, i, b, colour);
+    int32_t li = (int32_t)l, ri = (int32_t)r, ti = (int32_t)t, bi = (int32_t)b;
+    if(!field_clamp_range(&li, &ri, (int32_t)frame->width)) return;
+    if(!field_clamp_range(&ti, &bi, (int32_t)frame->height)) return;
+    for(int32_t i = li; i <= ri; i++) {
+        field_frame_set(frame, (uint32_t)i, (uint32_t)ti, colour);
+        field_frame_set(frame, (uint32_t)i, (uint32_t)bi, colour);
     }
 
-    for(uint32_t i = t; i <= b; i++) {
-        field_frame_set(frame, l, i, colour);
-        field_frame_set(frame, r, i, colour);
+    for(int32_t i = ti; i <= bi; i++) {
+        field_frame_set(frame, (uint32_t)li, (uint32_t)i, colour);
+        field_frame_set(frame, (uint32_t)ri, (uint32_t)i, colour);
     }
 }
 
@@ -815,9 +831,12 @@ static inline void field_draw_rect_o(Frame* restrict frame, uint32_t l, uint32_t
  */
 static inline void field_draw_rect_f(Frame* restrict frame, uint32_t l, uint32_t t, uint32_t r, uint32_t b, const uint32_t colour) {
     field_frame_mark(frame, (int32_t)l, (int32_t)t, (int32_t)r, (int32_t)b);
-    for(uint32_t y = t; y <= b; ++y) {
-        for(uint32_t x = l; x <= r; ++x) {
-            field_frame_set(frame, x, y, colour);
+    int32_t li = (int32_t)l, ri = (int32_t)r, ti = (int32_t)t, bi = (int32_t)b;
+    if(!field_clamp_range(&li, &ri, (int32_t)frame->width)) return;
+    if(!field_clamp_range(&ti, &bi, (int32_t)frame->height)) return;
+    for(int32_t y = ti; y <= bi; ++y) {
+        for(int32_t x = li; x <= ri; ++x) {
+            field_frame_set(frame, (uint32_t)x, (uint32_t)y, colour);
         }
     }
 }
@@ -831,8 +850,11 @@ static inline void field_draw_rect_f(Frame* restrict frame, uint32_t l, uint32_t
  */
 static inline void field_draw_line_v(Frame* restrict frame, uint32_t x, uint32_t yo, uint32_t ye, const uint32_t value) {
     field_frame_mark(frame, (int32_t)x, (int32_t)yo, (int32_t)x, (int32_t)ye);
-    for(uint32_t y = yo; y <= ye; ++y)
-        field_frame_set(frame, x, y, value);
+    int32_t xi = (int32_t)x, yi = (int32_t)yo, yei = (int32_t)ye;
+    if(!field_clamp_range(&xi, &xi, (int32_t)frame->width)) return;
+    if(!field_clamp_range(&yi, &yei, (int32_t)frame->height)) return;
+    for(int32_t y = yi; y <= yei; ++y)
+        field_frame_set(frame, (uint32_t)xi, (uint32_t)y, value);
 }
 
 /** @brief Draw a horizontal line.
@@ -844,8 +866,11 @@ static inline void field_draw_line_v(Frame* restrict frame, uint32_t x, uint32_t
  */
 static inline void field_draw_line_h(Frame* restrict frame, uint32_t y, uint32_t xo, uint32_t xe, const uint32_t value) {
     field_frame_mark(frame, (int32_t)xo, (int32_t)y, (int32_t)xe, (int32_t)y);
-    for(uint32_t x = xo; x <= xe; ++x)
-        field_frame_set(frame, x, y, value);
+    int32_t yi = (int32_t)y, xi = (int32_t)xo, xei = (int32_t)xe;
+    if(!field_clamp_range(&yi, &yi, (int32_t)frame->height)) return;
+    if(!field_clamp_range(&xi, &xei, (int32_t)frame->width)) return;
+    for(int32_t x = xi; x <= xei; ++x)
+        field_frame_set(frame, (uint32_t)x, (uint32_t)yi, value);
 }
 
 /** @brief Alpha-blend a source colour over a destination pixel by coverage.
@@ -1205,13 +1230,16 @@ static inline void field_sprite_load_stripe(Sprite* restrict sprite, const Frame
  */
 static inline void field_draw_ltrb_o(Frame* restrict canvas, const ltrb32u* restrict r, const uint32_t colour) {
     field_frame_mark(canvas, (int32_t)r->l, (int32_t)r->t, (int32_t)r->r, (int32_t)r->b);
-    for(uint32_t i = r->l; i <= r->r; ++i) {
-        field_frame_set(canvas, i, r->t, colour);
-        field_frame_set(canvas, i, r->b, colour);
+    int32_t l = (int32_t)r->l, t = (int32_t)r->t, rr = (int32_t)r->r, b = (int32_t)r->b;
+    if(!field_clamp_range(&l, &rr, (int32_t)canvas->width)) return;
+    if(!field_clamp_range(&t, &b, (int32_t)canvas->height)) return;
+    for(int32_t i = l; i <= rr; ++i) {
+        field_frame_set(canvas, (uint32_t)i, (uint32_t)t, colour);
+        field_frame_set(canvas, (uint32_t)i, (uint32_t)b, colour);
     }
-    for(uint32_t i = r->t; i <= r->b; i++) {
-        field_frame_set(canvas, r->l, i, colour);
-        field_frame_set(canvas, r->r, i, colour);
+    for(int32_t i = t; i <= b; i++) {
+        field_frame_set(canvas, (uint32_t)l, (uint32_t)i, colour);
+        field_frame_set(canvas, (uint32_t)rr, (uint32_t)i, colour);
     }
 }
 
@@ -1223,9 +1251,12 @@ static inline void field_draw_ltrb_o(Frame* restrict canvas, const ltrb32u* rest
 static inline void field_draw_ltrb_f(Frame* restrict canvas, const ltrb32u* restrict r, const uint32_t colour)
 {
     field_frame_mark(canvas, (int32_t)r->l, (int32_t)r->t, (int32_t)r->r, (int32_t)r->b);
-    for(uint32_t y = r->t; y <= r->b; ++y) {
-        for(uint32_t x = r->l; x <= r->r; ++x) {
-            field_frame_set(canvas, x, y, colour);
+    int32_t l = (int32_t)r->l, t = (int32_t)r->t, rr = (int32_t)r->r, b = (int32_t)r->b;
+    if(!field_clamp_range(&l, &rr, (int32_t)canvas->width)) return;
+    if(!field_clamp_range(&t, &b, (int32_t)canvas->height)) return;
+    for(int32_t y = t; y <= b; ++y) {
+        for(int32_t x = l; x <= rr; ++x) {
+            field_frame_set(canvas, (uint32_t)x, (uint32_t)y, colour);
         }
     }
 }
