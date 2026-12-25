@@ -318,67 +318,63 @@ static bool load_gl_functions(void)
  * Shaders
  ******************************************************************************************************************************/
 
-static const char* LAYER_VS = R"GLSL(
-#version 330 core
-layout(location = 0) in vec2 aPos;
-layout(location = 1) in vec2 aUV;
-out vec2 vUV;
-void main() {
-    gl_Position = vec4(aPos, 0.0, 1.0);
-    vUV = aUV;
-}
-)GLSL";
+static const char* LAYER_VS =
+    "#version 330 core\n"
+    "layout(location = 0) in vec2 aPos;\n"
+    "layout(location = 1) in vec2 aUV;\n"
+    "out vec2 vUV;\n"
+    "void main() {\n"
+    "    gl_Position = vec4(aPos, 0.0, 1.0);\n"
+    "    vUV = aUV;\n"
+    "}\n";
 
-static const char* LAYER_FS = R"GLSL(
-#version 330 core
-in vec2 vUV;
-out vec4 FragColor;
-uniform sampler2D uTex;
-void main() {
-    vec4 c = texture(uTex, vUV);
-    /* Frame data is 0xRRGGBBAA uint32_t. On little-endian, bytes in memory
-     * are AA BB GG RR, so GL_RGBA+GL_UNSIGNED_BYTE reads them as R=A, G=B,
-     * B=G, A=R. Swizzle back: output = (texA, texB, texG, texR) = (R, G, B, A). */
-    FragColor = vec4(c.a, c.b, c.g, c.r);
-}
-)GLSL";
+static const char* LAYER_FS =
+    "#version 330 core\n"
+    "in vec2 vUV;\n"
+    "out vec4 FragColor;\n"
+    "uniform sampler2D uTex;\n"
+    "void main() {\n"
+    "    vec4 c = texture(uTex, vUV);\n"
+    "    /* Frame data is 0xRRGGBBAA uint32_t. On little-endian, bytes in memory\n"
+    "     * are AA BB GG RR, so GL_RGBA+GL_UNSIGNED_BYTE reads them as R=A, G=B,\n"
+    "     * B=G, A=R. Swizzle back: output = (texA, texB, texG, texR) = (R, G, B, A). */\n"
+    "    FragColor = vec4(c.a, c.b, c.g, c.r);\n"
+    "}\n";
 
-static const char* LINE_VS = R"GLSL(
-#version 330 core
-layout(location = 0) in vec3 aPos;   /* xy = 0-1 normalized, Y-up; z = across-line UV (0..1) */
-uniform vec4 uColor;
-uniform vec4 uFade; /* x = alpha at point 0, y = per-point step, z = AA width */
-out vec4 vColor;
-out float vU;
-out float vAAWidth;
-void main() {
-    vec2 clip = vec2(aPos.x * 2.0 - 1.0, aPos.y * 2.0 - 1.0);
-    gl_Position = vec4(clip, 0.0, 1.0);
-    /* Each input point generates two vertices (left/right edge) */
-    float a = uFade.x + float(gl_VertexID / 2) * uFade.y;
-    vColor = vec4(uColor.rgb, a);
-    vU = aPos.z;
-    vAAWidth = uFade.z;
-}
-)GLSL";
+static const char* LINE_VS =
+    "#version 330 core\n"
+    "layout(location = 0) in vec3 aPos;   /* xy = 0-1 normalized, Y-up; z = across-line UV (0..1) */\n"
+    "uniform vec4 uColor;\n"
+    "uniform vec4 uFade; /* x = alpha at point 0, y = per-point step, z = AA width */\n"
+    "out vec4 vColor;\n"
+    "out float vU;\n"
+    "out float vAAWidth;\n"
+    "void main() {\n"
+    "    vec2 clip = vec2(aPos.x * 2.0 - 1.0, aPos.y * 2.0 - 1.0);\n"
+    "    gl_Position = vec4(clip, 0.0, 1.0);\n"
+    "    /* Each input point generates two vertices (left/right edge) */\n"
+    "    float a = uFade.x + float(gl_VertexID / 2) * uFade.y;\n"
+    "    vColor = vec4(uColor.rgb, a);\n"
+    "    vU = aPos.z;\n"
+    "    vAAWidth = uFade.z;\n"
+    "}\n";
 
-static const char* LINE_FS = R"GLSL(
-#version 330 core
-in vec4 vColor;
-in float vU;
-in float vAAWidth;
-out vec4 FragColor;
-void main() {
-    /* Procedural anti-aliasing: fixed AA width (no fwidth discontinuities
-     * at triangle-strip joints). d = 0 at centre, 1 at edge. */
-    float d = abs(vU - 0.5) * 2.0;
-    float coverage = 1.0 - smoothstep(1.0 - vAAWidth, 1.0, d);
-    /* Premultiplied alpha: overlapping fragments at joints add up
-     * instead of double-brightening. */
-    float a = vColor.a * coverage;
-    FragColor = vec4(vColor.rgb * a, a);
-}
-)GLSL";
+static const char* LINE_FS =
+    "#version 330 core\n"
+    "in vec4 vColor;\n"
+    "in float vU;\n"
+    "in float vAAWidth;\n"
+    "out vec4 FragColor;\n"
+    "void main() {\n"
+    "    /* Procedural anti-aliasing: fixed AA width (no fwidth discontinuities\n"
+    "     * at triangle-strip joints). d = 0 at centre, 1 at edge. */\n"
+    "    float d = abs(vU - 0.5) * 2.0;\n"
+    "    float coverage = 1.0 - smoothstep(1.0 - vAAWidth, 1.0, d);\n"
+    "    /* Premultiplied alpha: overlapping fragments at joints add up\n"
+    "     * instead of double-brightening. */\n"
+    "    float a = vColor.a * coverage;\n"
+    "    FragColor = vec4(vColor.rgb * a, a);\n"
+    "}\n";
 
 /******************************************************************************************************************************
  * GL pipeline state
