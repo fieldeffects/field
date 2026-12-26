@@ -557,6 +557,11 @@ void    fieldDestroyField(Field* restrict);
  */
 static void  fieldPlaceNode(Field* restrict, Node* restrict, uint32_t, uint32_t);
 
+/** @brief Show or hide a node, erasing/restoring its screen rectangle in all
+ *  visual and stencil layers (no stale pixels or hit areas when hidden). */
+void    field_set_node_visible(Field* restrict, Node* restrict, bool);
+void    field_rebuild_stencils(Field* restrict);
+
 /** @brief Resize the field to new dimensions and re-anchor its nodes.
  *  @details Resizes every render layer (and the root canvas buffer) to the new
  *           size, then resizes/moves every visible node whose
@@ -1179,6 +1184,66 @@ static inline void fieldPlaceNode(Field* restrict field, Node* restrict node, ui
     /* Anchored nodes snap to the window borders immediately at placement. */
     if(node->anchors != NONE)
         field_anchor_node(field, node);
+}
+
+/** @brief Rebuild the hit-test stencils (SC/SN) from all visible nodes.
+ *  @details SC/SN are a pure function of the visible nodes: SN is each node's
+ *           ST_NODE frame rect stamped with the node index, SC is the
+ *           node-local entity stencil (node->buffer) copied at the frame
+ *           position — the same stamping fieldPlaceNode/field_anchor_node do.
+ *           Nodes are stamped in index order, so a later (higher) node wins
+ *           where rects overlap; field_frame_copy_at skips zero pixels, so a
+ *           node's TRANSPARENT entities (labels) let the underlying node's
+ *           stencil show through. Node 0 is the canvas and is not stamped:
+ *           SC/SN value 0 means "no entity/node". */
+void field_rebuild_stencils(Field* restrict field) {
+    field_frame_clr(field->layer[SC]);
+    field_frame_clr(field->layer[SN]);
+    for(uint32_t n = 1; n < field->nodes; ++n) {
+        if(!field->node[n].visible) continue;
+
+        /* The ST_NODE (frame) entity's bounds are the node's screen rect. */
+        Entity* frame_entity = nullptr;
+        for(uint32_t i = 0; i < field->node[n].entities; ++i) {
+            if(field->node[n].at[i].type == ST_NODE) {
+                frame_entity = &field->node[n].at[i];
+                break;
+            }
+        }
+        if(!frame_entity) continue;
+
+        field_draw_ltrb_f(field->layer[SN], &frame_entity->bounds, n);
+        field_frame_copy_at(field->layer[SC], &field->node[n].buffer,
+                        frame_entity->bounds.l, frame_entity->bounds.t);
+    }
+}
+
+/** @brief Show or hide a node on the canvas.
+ *  @details Hiding erases the node's screen rectangle from the visual layers
+ *           (NG/TL/FG/ST), so no stale pixels remain — the node covering that
+ *           region (e.g. the viewport) must repaint it, which the host triggers
+ *           via the covering node's repaint flag. Both directions then rebuild
+ *           the SC/SN stencils from the visible nodes (field_rebuild_stencils):
+ *           a hidden node's rect falls through to the node beneath it, and a
+ *           shown node re-stamps its entity stencil — a plain buffer copy alone
+ *           cannot restore it, because field_frame_copy_at skips zero pixels
+ *           (TRANSPARENT labels would leave holes in SC). Showing also marks
+ *           all child entities for repaint. */
+void field_set_node_visible(Field* restrict field, Node* restrict node, bool visible) {
+    if (node->visible == visible) return;
+    if (node->entities == 0) { node->visible = visible; return; }
+    const ltrb32u r = node->at[0].bounds;   /* the ST_NODE carrier entity, screen space */
+    if (!visible) {
+        static constexpr uint32_t layers[] = { NG, TL, FG, ST };
+        for (uint32_t i = 0; i < (uint32_t)(sizeof(layers) / sizeof(layers[0])); ++i)
+            field_draw_ltrb_f(field->layer[layers[i]], &r, 0x0);
+    } else {
+        for (uint32_t i = 0; i < node->entities; ++i)
+            node->at[i].repaint = true;
+    }
+    node->visible = visible;
+    field_rebuild_stencils(field);
+    field->repaint = true;
 }
 
 /** Entity Utility ************************************************************************************************************/
@@ -2069,10 +2134,17 @@ static void field_draw_sprite_button(Entity* restrict entity) {
     else
         spr = ((SpriteButton*)entity->extension)->sprite;
 
+    /* The sprite is drawn centred inside the widget's bounds, so an icon can
+     * be a couple of px smaller than the button it belongs to (offset 0 when
+     * they are the same size). */
+    int32_t ox = ((int32_t)entity->width  - (int32_t)spr->width)  / 2;
+    int32_t oy = ((int32_t)entity->height - (int32_t)spr->height) / 2;
+    if(ox < 0) ox = 0;
+    if(oy < 0) oy = 0;
     if(entity->value[CP_COARSE] > 0.5f)
-        field_frame_copy_at(field->layer[FG], &spr->data[1], entity->bounds.l, entity->bounds.t);
+        field_frame_copy_at(field->layer[FG], &spr->data[1], entity->bounds.l + (uint32_t)ox, entity->bounds.t + (uint32_t)oy);
     else
-        field_frame_copy_at(field->layer[FG], &spr->data[0], entity->bounds.l, entity->bounds.t);
+        field_frame_copy_at(field->layer[FG], &spr->data[0], entity->bounds.l + (uint32_t)ox, entity->bounds.t + (uint32_t)oy);
 
     entity->repaint = false;
 }
@@ -2785,31 +2857,9 @@ void field_resize_field(Field* restrict field, uint32_t w, uint32_t h) {
         field_anchor_node(field, &field->node[n]);
     }
 
-    /* Rebuild the hit-test stencils. SC/SN are a pure function of the
-     * visible nodes: SN is the ST_NODE frame rect stamped with the node
-     * index, SC is the node-local entity stencil (node->buffer) copied at
-     * the frame position — the same stamping fieldPlaceNode/field_anchor_node do.
-     * Node 0 is the canvas and is not stamped: SC/SN value 0 means "no
-     * entity/node" and hit-tests resolve it to the root canvas. */
-    field_frame_clr(field->layer[SC]);
-    field_frame_clr(field->layer[SN]);
-    for(uint32_t n = 1; n < field->nodes; ++n) {
-        if(!field->node[n].visible) continue;
-
-        /* The ST_NODE (frame) entity's bounds are the node's screen rect. */
-        Entity* frame_entity = nullptr;
-        for(uint32_t i = 0; i < field->node[n].entities; ++i) {
-            if(field->node[n].at[i].type == ST_NODE) {
-                frame_entity = &field->node[n].at[i];
-                break;
-            }
-        }
-        if(!frame_entity) continue;
-
-        field_draw_ltrb_f(field->layer[SN], &frame_entity->bounds, n);
-        field_frame_copy_at(field->layer[SC], &field->node[n].buffer,
-                        frame_entity->bounds.l, frame_entity->bounds.t);
-    }
+    /* Rebuild the hit-test stencils (SC/SN are a pure function of the
+     * visible nodes — see field_rebuild_stencils). */
+    field_rebuild_stencils(field);
 
     /* Re-drag established cords. Splines are stored in window-normalised UVs
      * (field_screen_to_uv at drag time), so after a resize they map to different
