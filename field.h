@@ -1674,10 +1674,20 @@ static void field_set_slider(Entity* restrict entity, int x, int y) {
     }
 
     if(value < ext->range[0]) {
+        /* Rebase the drag base at the limit: the delta is measured from
+         * SP_CURSOR_PRIOR, so without this the over-drag distance past the
+         * limit would stay banked and the value would not leave the limit
+         * until the cursor paid that distance back (hysteresis). */
+        ext->memory[CP_COARSE] = ext->range[0];
+        field->memory[SP_CURSOR_PRIOR].x = x;
+        field->memory[SP_CURSOR_PRIOR].y = y;
         *coarse = ext->range[0];
         *fine = 0.0f;
     }
     else if(value > ext->range[1]) {
+        ext->memory[CP_COARSE] = ext->range[1];
+        field->memory[SP_CURSOR_PRIOR].x = x;
+        field->memory[SP_CURSOR_PRIOR].y = y;
         *coarse = ext->range[1];
         *fine = 0.0f;
     }
