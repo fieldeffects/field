@@ -104,7 +104,8 @@ typedef struct SectorDescriptor SectorDescriptor;
  * @note ST_LIMIT must remain the last entry; it is the table size.
  */
 typedef enum {
-    ST_SLIDER,                  ///< Linear slider (horizontal or vertical).
+    ST_SLIDER,                  ///< Linear slider (horizontal or vertical; visual
+                                ///< style in SubType: SS_GRIP / SS_RIBBON / SS_BIPOLAR).
     ST_ENCODER,                 ///< Endless rotary encoder with wrap-around.
     ST_ROTARY,                  ///< Rotary knob with sprite frames.
     ST_SPRITE_INF_SLIDER,       ///< Infinite slider rendered via sprite frames.
@@ -122,12 +123,19 @@ typedef enum {
 } SectorType;
 
 /**
- * @brief Visual subtype for sliders and encoders.
+ * @brief Visual subtype for sliders and encoders (see field_draw_slider).
  */
 typedef enum {
-    SS_A,                       ///< Slider style A — filled bar from start to value.
-    SS_B,                       ///< Slider style B — filled bar from value to end.
-    SS_C,                       ///< Slider style C — bipolar, filled from zero to value.
+    SS_GRIP,                       ///< GRIP: a narrow highlighted thumb drawn AT the
+                                ///< value (horizontal slider: vertical bar at value x).
+                                ///< For sliders that TUNE a parameter (rates, steps,
+                                ///< directions, colours, seeds).
+    SS_RIBBON,                       ///< RIBBON: the track is FILLED from the range start
+                                ///< up to the value. For sliders representing an
+                                ///< AMOUNT (sizes, counts, positions, indices).
+    SS_BIPOLAR,                       ///< BIPOLAR: track filled from the zero point to the
+                                ///< value (range must span zero; the fill side shows
+                                ///< the sign).
 
     SS_LIMIT                    ///< Sentinel — number of subtypes.
 
@@ -352,7 +360,7 @@ struct Checkbox {
  * @brief Extension data for slider entities (ST_SLIDER).
  */
 struct Slider {
-    SubType     type;           ///< Visual subtype (SS_A / SS_B / SS_C).
+    SubType     type;           ///< Visual subtype (SS_GRIP / SS_RIBBON / SS_BIPOLAR).
     float       default_value;  ///< Default value at reset.
     float       step[CP_LIMIT]; ///< Step size per precision mode.
     float       memory[CP_LIMIT]; ///< Value snapshot at drag start.
@@ -1679,7 +1687,7 @@ static void field_set_slider(Entity* restrict entity, int x, int y) {
     entity->callback[F_CE_VALUE](entity, entity->target[F_CE_VALUE]);
 }
 
-/** @brief Draw a slider widget (supports subtypes SS_A, SS_B, SS_C).
+/** @brief Draw a slider widget (supports subtypes SS_GRIP, SS_RIBBON, SS_BIPOLAR).
  *  @param entity  Slider entity to draw.
  */
 static void field_draw_slider(Entity* restrict entity) {
@@ -1693,7 +1701,7 @@ static void field_draw_slider(Entity* restrict entity) {
     float frac = (*coarse - ext->range[0]) / (ext->range[1] - ext->range[0]);
 
     switch(ext->type) {
-        case SS_A:
+        case SS_GRIP:
             if(entity->flags & VERTICAL) {
                 int h   = entity->bounds.b - entity->bounds.t - GRIP * 2 - GAP * 2;
                 int pos = (int)((1.0f - frac) * (float)h) + entity->bounds.t + GRIP + GAP;
@@ -1707,7 +1715,7 @@ static void field_draw_slider(Entity* restrict entity) {
             }
             break;
 
-        case SS_B:
+        case SS_RIBBON:
             if(entity->flags & VERTICAL) {
                 int h   = entity->bounds.b - entity->bounds.t - GAP * 2;
                 int pos = (int)((1.0f - frac) * (float)h) + entity->bounds.t + GAP;
@@ -1721,7 +1729,7 @@ static void field_draw_slider(Entity* restrict entity) {
             }
             break;
 
-        case SS_C: {
+        case SS_BIPOLAR: {
             float range_span = ext->range[1] - ext->range[0];
             float zero_frac = (0.0f - ext->range[0]) / range_span;
             float frac = (*coarse - ext->range[0]) / range_span;

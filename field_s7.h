@@ -293,9 +293,9 @@ void field_s7_bind_constants(s7_scheme *s7) {
     /* ST_CRT is NOT a core type — plugins/oscillograph.h registers it at runtime
      * and binds the ST_CRT Scheme variable itself. */
 
-    s7_define_variable(s7, "SS_A",                  s7_make_integer(s7, SS_A));
-    s7_define_variable(s7, "SS_B",                  s7_make_integer(s7, SS_B));
-    s7_define_variable(s7, "SS_C",                  s7_make_integer(s7, SS_C));
+    s7_define_variable(s7, "SS_GRIP",                  s7_make_integer(s7, SS_GRIP));
+    s7_define_variable(s7, "SS_RIBBON",                  s7_make_integer(s7, SS_RIBBON));
+    s7_define_variable(s7, "SS_BIPOLAR",                  s7_make_integer(s7, SS_BIPOLAR));
 
     s7_define_variable(s7, "CP_COARSE",             s7_make_integer(s7, CP_COARSE));
     s7_define_variable(s7, "CP_FINE",               s7_make_integer(s7, CP_FINE));
