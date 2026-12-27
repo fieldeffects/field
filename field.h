@@ -1608,11 +1608,18 @@ void field_composite(Field* restrict field, Frame* restrict out, uint32_t xo, ui
 
 /**
  * @brief Handle mouse drag: forward to the pressed entity's drag handler.
+ * @details Only MOVEABLE entities actually move: a pressed ST_NODE without the
+ *          MOVEABLE flag (e.g. a docked panel's carrier) must NOT drag — its
+ *          drag handler would stage/move the whole node. Control types
+ *          (sliders, encoders, …) drag via their own handlers while pressed,
+ *          so only the node case is gated here.
  * @param field  Target field.
  * @param x      Mouse X coordinate.
  * @param y      Mouse Y coordinate.
  */
 void field_hit_test_drag(Field* restrict field, int x, int y) {
+    if (!field->pressed) return;
+    if (field->pressed->type == ST_NODE && !(field->pressed->flags & MOVEABLE)) return;
     drag_entity[field->pressed->type](field->pressed, x, y);
     field->repaint = true;
 }
@@ -1711,7 +1718,12 @@ static void field_set_checkbox(Entity* restrict entity, [[maybe_unused]] int x, 
             for(uint32_t n = 0; n < field->nodes; ++n) {
                 for(uint32_t i = 0; i < field->node[n].entities; ++i) {
                     auto r = &field->node[n].at[i];
-                    if((r->flags & RADIO) && ext->radio_id == id && r != entity) {
+                    /* compare the CANDIDATE's group, not the pressed entity's —
+                     * ext->radio_id == id is always true (id IS ext->radio_id);
+                     * without r's own radio_id every radio in the field would be
+                     * cleared on any radio click, across groups */
+                    if((r->flags & RADIO) && r != entity &&
+                       ((Checkbox*)r->extension)->radio_id == id) {
                         r->value[CP_COARSE] = 0.0f;
                         r->repaint = true;
                     }
