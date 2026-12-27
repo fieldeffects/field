@@ -1165,6 +1165,13 @@ void fieldDestroyField(Field* restrict field) {
 static inline void fieldPlaceNode(Field* restrict field, Node* restrict node, uint32_t x, uint32_t y) {
     node->visible = true;
     field_draw_ltrb_f(node->parent->layer[SN], &(ltrb32u) { .l = x, .t = y, x + node->width, y + node->height }, node->index);
+    /* The node OWNS its whole SC rect: clear it first, then copy the local
+     * entity buffer. copy_at skips zero pixels, so without the clear the
+     * bare frame (and TRANSPARENT entities) would leak the SC value of the
+     * node beneath, and the hit test would resolve that leaked value as a
+     * node-local entity index of THIS node — a wrong entity. With the
+     * clear, SC 0 inside the node rect means the node's carrier (at[0]). */
+    field_draw_ltrb_f(node->parent->layer[SC], &(ltrb32u) { .l = x, .t = y, x + node->width, y + node->height }, 0);
     field_frame_copy_at(node->parent->layer[SC], &node->buffer, x, y);
     /* SN changed — the canvas grid is drawn around node areas and must be
      * redrawn. Node 0, entity 0 is the root canvas (see fieldCreateField). */
@@ -1192,10 +1199,13 @@ static inline void fieldPlaceNode(Field* restrict field, Node* restrict node, ui
  *           node-local entity stencil (node->buffer) copied at the frame
  *           position — the same stamping fieldPlaceNode/field_anchor_node do.
  *           Nodes are stamped in index order, so a later (higher) node wins
- *           where rects overlap; field_frame_copy_at skips zero pixels, so a
- *           node's TRANSPARENT entities (labels) let the underlying node's
- *           stencil show through. Node 0 is the canvas and is not stamped:
- *           SC/SN value 0 means "no entity/node". */
+ *           where rects overlap. Each node's SC rect is CLEARED before its
+ *           local entity buffer is copied (copy_at skips zero pixels): the
+ *           topmost node owns its WHOLE rect — bare frame and TRANSPARENT
+ *           entities read SC 0, which the hit test resolves to the node's
+ *           carrier entity (at[0], ST_NODE), never to a node beneath.
+ *           Node 0 is the canvas and is not stamped: SC/SN value 0 outside
+ *           every visible node means "no entity/node". */
 void field_rebuild_stencils(Field* restrict field) {
     field_frame_clr(field->layer[SC]);
     field_frame_clr(field->layer[SN]);
@@ -1213,6 +1223,9 @@ void field_rebuild_stencils(Field* restrict field) {
         if(!frame_entity) continue;
 
         field_draw_ltrb_f(field->layer[SN], &frame_entity->bounds, n);
+        /* own the whole SC rect before copying the local entity stencil
+         * (same as fieldPlaceNode) */
+        field_draw_ltrb_f(field->layer[SC], &frame_entity->bounds, 0);
         field_frame_copy_at(field->layer[SC], &field->node[n].buffer,
                         frame_entity->bounds.l, frame_entity->bounds.t);
     }
