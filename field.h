@@ -1538,7 +1538,14 @@ void field_hit_test(Field* restrict field, int x, int y) {
 /**
  * @brief Handle mouse-wheel scroll over the field.
  *  @details Hit-tests at (x, y) and forwards the scroll delta to the entity
- *           under the cursor via its scroll_entity[] handler.
+ *           under the cursor via its scroll_entity[] handler. The hover state
+ *           (@c current[], the entity's @c hovered flag) is deliberately LEFT
+ *           as the hit test set it: clearing it here would make the next
+ *           field_hit_test at the same pixel see a phantom hover transition,
+ *           repaint the node's carrier (at[0]) — which paints its grey panel
+ *           over the whole node rect in NG — while a fullscreen custom sector
+ *           covering the frame (e.g. a viewport) skips its NG refill when its
+ *           own signature is unchanged, leaving the panel grey on screen.
  *  @param field  Target field.
  *  @param x      Mouse X coordinate.
  *  @param y      Mouse Y coordinate.
@@ -1553,7 +1560,6 @@ void field_scroll(Field* restrict field, int x, int y, int dx, int dy) {
         if(cn < field->nodes && ce < field->node[cn].entities)
             scroll_entity[field->node[cn].at[ce].type](&field->node[cn].at[ce], dx, dy);
     }
-    field->current[IP_ENTITY] = 0;
     field->repaint = true;
 }
 
