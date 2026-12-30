@@ -291,20 +291,47 @@ static inline void field_env_draw(Entity* restrict entity) {
     field_frame_copy_at(field->layer[FG], ext->frame, entity->bounds.l, entity->bounds.t);
 
     if (ext->n >= 1 && ext->trace && w >= 3 && h >= 3) {
-        field_frame_clr(ext->trace);
-        /* polyline: sample the curve across the inner width, AA segments */
+        /* Fill the scratch with the widget background instead of clearing to
+         * transparent black: field_frame_copy_at copies non-zero pixels OPAQUELY,
+         * so AA fringes blended against 0 would land on FG pre-darkened (the
+         * visible dark notches along the line). Blending against the real bg
+         * colour gives correct coverage. */
+        field_frame_fill(ext->trace, BUTTONS);
+        /* polyline: per-column vertical-span rasterizer. The envelope is a
+         * function of x, so for each pixel column we take the curve's y-span
+         * over that column and fill rows with analytic coverage
+         * (clamp(hw - dist_to_span)). Chaining short AA segments instead makes
+         * the fringe accumulate with a per-segment period — the "braid" visible
+         * at shallow angles. Column spans share endpoints, so the line is
+         * continuous across columns. */
         const int iw = (int)w - 2;             /* inner width in px (x = 1 .. w-2) */
         if (iw >= 1) {
-            float px = 0.0f, py = 0.0f;
-            for (int k = 0; k <= iw; ++k) {
-                const float tf = (float)k / (float)iw;
-                const float vf = fminf(fmaxf(field_env_eval(ext, tf), 0.0f), 1.0f);
-                const float cx = 1.0f + (float)k;
-                const float cy = (float)(h - 1) - vf * (float)(h - 2);
-                if (k > 0)
-                    field_draw_segment_aa(ext->trace, px, py, cx, cy,
-                                          FIELD_ENV_LINE_WIDTH, ext->col_line);
-                px = cx; py = cy;
+            const float hw = FIELD_ENV_LINE_WIDTH + 0.5f;   /* core + AA fringe, as segment_aa */
+            for (int cx = 0; cx < iw; ++cx) {
+                const float ta = (float)cx / (float)iw;
+                const float tb = (float)(cx + 1) / (float)iw;
+                const float tm = 0.5f * (ta + tb);
+                float ylo = 1e30f, yhi = -1e30f;
+                for (int s2 = 0; s2 < 3; ++s2) {
+                    const float t = s2 == 0 ? ta : (s2 == 1 ? tb : tm);
+                    const float vf = fminf(fmaxf(field_env_eval(ext, t), 0.0f), 1.0f);
+                    const float cy = (float)(h - 1) - vf * (float)(h - 2);
+                    if (cy < ylo) ylo = cy;
+                    if (cy > yhi) yhi = cy;
+                }
+                const int py0 = (int)floorf(ylo - hw), py1 = (int)ceilf(yhi + hw);
+                const uint32_t px = (uint32_t)(1 + cx);
+                for (int py = py0; py <= py1; ++py) {
+                    if (py < 0 || py >= (int)h) continue;
+                    const float ccy = (float)py + 0.5f;
+                    float d = 0.0f;
+                    if (ccy < ylo) d = ylo - ccy;
+                    else if (ccy > yhi) d = ccy - yhi;
+                    const float cov = hw - d;
+                    if (cov <= 0.0f) continue;
+                    uint32_t* p = &ext->trace->data[(size_t)py * w + px];
+                    *p = cov >= 1.0f ? ext->col_line : field_blend_coverage(*p, ext->col_line, cov);
+                }
             }
         }
         /* control points: (2*radius+1)^2 filled squares, widget-local */
